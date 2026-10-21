@@ -1,7 +1,18 @@
 import torch
 
 def compute_mean_mad(dataloaders, label_property):
-    values = dataloaders['train'].dataset.data[label_property]
+    dataset = dataloaders['train'].dataset
+    if isinstance(dataset, torch.utils.data.Subset):
+        indices = torch.as_tensor(dataset.indices, dtype=torch.long)
+        dataset = dataset.dataset
+        while isinstance(dataset, torch.utils.data.Subset):
+            indices = torch.as_tensor(dataset.indices, dtype=torch.long)[indices]
+            dataset = dataset.dataset
+        if dataset.perm is not None:
+            indices = dataset.perm[indices]
+        values = dataset.data[label_property][indices]
+    else:
+        values = dataset.data[label_property]
     meann = torch.mean(values)
     ma = torch.abs(values - meann)
     mad = torch.mean(ma)

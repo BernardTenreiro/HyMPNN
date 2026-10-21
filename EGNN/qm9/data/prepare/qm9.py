@@ -12,6 +12,8 @@ import urllib.request
 from qm9.data.prepare.process import process_xyz_files, process_xyz_gdb9
 from qm9.data.prepare.utils import download_data, is_int, cleanup_file
 
+STANDARD_QM9_SPLIT_SIZES = {'train': 100000, 'valid': 17748, 'test': 13083}
+
 
 def download_dataset_qm9(datadir, dataname, splits=None, calculate_thermo=True, exclude=True, cleanup=True):
     """
@@ -36,7 +38,7 @@ def download_dataset_qm9(datadir, dataname, splits=None, calculate_thermo=True, 
 
     logging.info('Using existing local QM9 archive.')
 
-    gdb9_tar_data = r"C:\Users\bernt\OneDrive\Desktop\HyMPNN\qm9\raw\dsgdb9nsd.xyz.tar.bz2"
+    gdb9_tar_data = r"C:\Users\bernt\Desktop\HyEGNN\qm9\raw\dsgdb9nsd.xyz.tar.bz2"
 
     #urllib.request.urlretrieve(gdb9_url_data, filename=gdb9_tar_data)
     #logging.info('GDB9 dataset downloaded successfully!')
@@ -90,7 +92,7 @@ def gen_splits_gdb9(gdb9dir, cleanup=True):
     gdb9_txt_excluded = join(gdb9dir, 'uncharacterized.txt')
     urllib.request.urlretrieve(gdb9_url_excluded, filename=gdb9_txt_excluded)
 
-    dir = r"C:\Users\bernt\OneDrive\Desktop\HyMPNN\qm9\raw\uncharacterized.txt"
+    dir = r"C:\Users\bernt\Desktop\HyEGNN\qm9\raw\uncharacterized.txt"
     # First get list of excluded indices
     excluded_strings = []
     with open(dir) as f:
@@ -136,10 +138,8 @@ def gen_splits_gdb9(gdb9dir, cleanup=True):
 
     splits = {'train': train, 'valid': valid, 'test': test}
 
-    '''# Lower samples just for testing.
-    splits['train'] = splits['train'][:300]
-    splits['valid'] = splits['valid'][:300]
-    splits['test'] = splits['test'][:300]'''
+    # Always cache the standard splits. Optional run-specific limits are
+    # applied when loading, so they never truncate the shared dataset files.
 
     # Cleanup
     cleanup_file(gdb9_txt_excluded, cleanup)

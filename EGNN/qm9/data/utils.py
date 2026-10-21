@@ -7,10 +7,12 @@ import os
 from torch.utils.data import DataLoader
 from qm9.data.dataset import ProcessedDataset
 from qm9.data.prepare import prepare_dataset
+from qm9.data.prepare.qm9 import STANDARD_QM9_SPLIT_SIZES
 
 
 def initialize_datasets(args, datadir, dataset, subset=None, splits=None,
-                        force_download=False, subtract_thermo=False):
+                        force_download=False, subtract_thermo=False,
+                        split_limits=None):
     """
     Initialize datasets.
 
@@ -71,6 +73,26 @@ def initialize_datasets(args, datadir, dataset, subset=None, splits=None,
 
     # Get a list of all species across the entire dataset
     all_species = _get_species(datasets, ignore_check=False)
+
+    # Slice every property before constructing ProcessedDataset so statistics,
+    # label normalization, and sampling all use the same selected molecules.
+    # Species are determined from the full splits to retain all input channels.
+    if split_limits is not None:
+        for split, data in datasets.items():
+            limit = split_limits[split]
+            if limit != -1 and limit < 1:
+                raise ValueError(f'{split} sample limit must be -1 or positive.')
+            available = len(data['charges'])
+            required = STANDARD_QM9_SPLIT_SIZES[split] if limit == -1 else limit
+            if available < required or (limit == -1 and available != required):
+                raise ValueError(
+                    f'QM9 {split} cache contains {available} samples; requested {required}. '
+                    'If this cache was prepared with hard-coded limits, rerun with '
+                    '--rebuild_dataset to regenerate the standard splits. Otherwise '
+                    'choose a sample limit within the available split size.')
+            if limit != -1:
+                datasets[split] = {key: value[:limit] for key, value in data.items()}
+            num_pts[split] = -1
 
     # Now initialize MolecularDataset based upon loaded data
     datasets = {split: ProcessedDataset(data, num_pts=num_pts.get(

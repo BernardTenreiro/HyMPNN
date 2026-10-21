@@ -88,3 +88,18 @@ class ProcessedDataset(Dataset):
         if self.perm is not None:
             idx = self.perm[idx]
         return {key: val[idx] for key, val in self.data.items()}
+
+    def __getitems__(self, indices):
+        """Gather whole batches for qm9.data.collate.collate_fn in one operation.
+
+        Processed QM9 tensors already share a padded atom dimension. Avoid
+        creating and restacking one dictionary of tensor views per molecule.
+        Scalar __getitem__ remains available for individual samples.
+        """
+        indices = torch.as_tensor(indices, dtype=torch.long)
+        if self.perm is not None:
+            indices = self.perm.index_select(0, indices)
+        batch = {key: value.index_select(0, indices)
+                 for key, value in self.data.items()}
+        batch['_sample_index'] = indices
+        return batch

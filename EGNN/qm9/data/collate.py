@@ -69,7 +69,10 @@ def collate_fn(batch):
     batch : dict of Pytorch tensors
         The collated data.
     """
-    batch = {prop: batch_stack([mol[prop] for mol in batch]) for prop in batch[0].keys()}
+    # ProcessedDataset gathers fixed-size tensors in bulk. Keep the list path
+    # for other datasets and variable-length molecules.
+    if not isinstance(batch, dict):
+        batch = {prop: batch_stack([mol[prop] for mol in batch]) for prop in batch[0].keys()}
 
     to_keep = (batch['charges'].sum(0) > 0)
 

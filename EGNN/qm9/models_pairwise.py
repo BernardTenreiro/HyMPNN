@@ -1,7 +1,11 @@
 from models.gcl import E_GCL, unsorted_segment_sum
 import torch
 from torch import nn
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Tuple
+import hashlib
+import time
+
+import numpy as np
 
 
 class E_GCL_mask(E_GCL):
@@ -309,326 +313,6 @@ class PairwiseEGCL(nn.Module):
         return h_updated
 
 ###############################################################################
-# Pairwise Joint Update Layer
-###############################################################################
-
-class PairwiseJointLayer(nn.Module):
-    """
-    Pairwise update with a single learnable function.
-
-    Unlike the standard EGNN, there is no separate message function
-    followed by aggregation and then a node-update function.
-
-    For each selected pair (i, j):
-
-        h_i' = h_i + f(h_i, h_j, radial)
-        h_j' = h_j + f(h_j, h_i, radial)
-
-    The same learnable function f is used for both directions.
-
-    Because the selected edges form a matching, there is no need for
-    message aggregation: each node interacts with at most one other
-    node in this layer.
-
-    Nodes that are not part of a selected pair remain unchanged.
-
-    Coordinates are not updated, matching E_GCL_mask.
-    """
-
-    def __init__(
-        self,
-        hidden_nf,
-        act_fn=nn.SiLU(),
-        node_attr_dim=0
-    ):
-        super(PairwiseJointLayer, self).__init__()
-
-        self.hidden_nf = hidden_nf
-        self.node_attr_dim = node_attr_dim
-
-        # Input:
-        #
-        #   h_i       -> hidden_nf
-        #   h_j       -> hidden_nf
-        #   radial    -> 1
-        #   node_attr -> node_attr_dim (optional)
-        #
-        # Output:
-        #
-        #   update -> hidden_nf
-
-        self.update_mlp = nn.Sequential(
-            nn.Linear(
-                2 * hidden_nf + 1 + node_attr_dim,
-                hidden_nf
-            ),
-            act_fn,
-            nn.Linear(
-                hidden_nf,
-                hidden_nf
-            )
-        )
-
-    def forward(
-        self,
-        h,
-        x,
-        rows,
-        cols,
-        node_attr=None
-    ):
-        """
-        Args:
-            h:
-                (total_nodes, hidden_nf)
-
-            x:
-                (total_nodes, 3)
-
-            rows:
-                (num_pairs,) first endpoint of each pair
-
-            cols:
-                (num_pairs,) second endpoint of each pair
-
-            node_attr:
-                (total_nodes, node_attr_dim), optional
-
-        Returns:
-            h_updated:
-                (total_nodes, hidden_nf)
-        """
-
-        if rows.size(0) == 0:
-            return h
-
-        # ============================================================
-        # Select pair endpoints
-        # ============================================================
-
-        h_i = h[rows]
-        h_j = h[cols]
-
-        # ============================================================
-        # Radial distance
-        # ============================================================
-
-        coord_diff = x[rows] - x[cols]
-
-        radial = torch.sum(
-            coord_diff ** 2,
-            dim=1,
-            keepdim=True
-        )
-
-        # ============================================================
-        # Node attributes
-        # ============================================================
-
-        if node_attr is not None:
-            node_attr_i = node_attr[rows]
-            node_attr_j = node_attr[cols]
-        else:
-            node_attr_i = None
-            node_attr_j = None
-
-        # ============================================================
-        # Direct pairwise update
-        #
-        # h_i' = h_i + f(h_i, h_j, radial)
-        # h_j' = h_j + f(h_j, h_i, radial)
-        #
-        # Same learnable function is used in both directions.
-        # ============================================================
-
-        if node_attr_i is not None:
-
-            input_i = torch.cat(
-                [
-                    h_i,
-                    h_j,
-                    radial,
-                    node_attr_i
-                ],
-                dim=-1
-            )
-
-            input_j = torch.cat(
-                [
-                    h_j,
-                    h_i,
-                    radial,
-                    node_attr_j
-                ],
-                dim=-1
-            )
-
-        else:
-
-            input_i = torch.cat(
-                [
-                    h_i,
-                    h_j,
-                    radial
-                ],
-                dim=-1
-            )
-
-            input_j = torch.cat(
-                [
-                    h_j,
-                    h_i,
-                    radial
-                ],
-                dim=-1
-            )
-
-        # ============================================================
-        # One batched neural-network call
-        # ============================================================
-
-        update_input = torch.cat(
-            [input_i, input_j],
-            dim=0
-        )
-
-        updates = self.update_mlp(update_input)
-
-        update_i, update_j = torch.chunk(
-            updates,
-            2,
-            dim=0
-        )
-
-        # ============================================================
-        # Residual updates
-        # ============================================================
-
-        h_i_new = h_i + update_i
-        h_j_new = h_j + update_j
-
-        # ============================================================
-        # Write back into full node tensor
-        # ============================================================
-
-        h_updated = h.clone()
-
-        h_updated[rows] = h_i_new
-        h_updated[cols] = h_j_new
-
-        return h_updated
-
-###############################################################################
-# PairwiseSymmetricLayer
-###############################################################################
-
-class PairwiseSymmetricLayer(nn.Module):
-    """
-    Pairwise update using a single symmetric MLP.
-
-    The pair representation is:
-        h_s = h_i + h_j
-        h_d = h_i - h_j
-
-    The MLP receives only symmetric quantities:
-        [h_s, |h_d|, radial]
-
-    The MLP produces a single symmetric update:
-        z = f(h_s, |h_d|, radial)
-
-    Both endpoints receive the same update:
-        h_i_new = h_i + z
-        h_j_new = h_j + z
-
-    This is permutation equivariant because swapping i <-> j leaves
-    h_s, |h_d|, and radial unchanged, while the same update is applied
-    to both endpoints.
-
-    Nodes NOT in the matching pass through unchanged.
-    """
-
-    def __init__(self, hidden_nf, act_fn=nn.SiLU()):
-        super(PairwiseSymmetricLayer, self).__init__()
-
-        self.hidden_nf = hidden_nf
-
-        # Input:
-        #   h_s       -> hidden_nf
-        #   |h_d|     -> hidden_nf
-        #   radial     -> 1
-        #
-        # Total = 2 * hidden_nf + 1
-
-        self.f = nn.Sequential(
-            nn.Linear(2 * hidden_nf + 1, hidden_nf),
-            act_fn,
-            nn.Linear(hidden_nf, hidden_nf),
-        )
-
-    def forward(self, h, x, rows, cols):
-        """
-        Args:
-            h:
-                (total_nodes, hidden_nf) node embeddings
-
-            x:
-                (total_nodes, 3) coordinates
-
-            rows:
-                (num_matched_edges,) source indices
-
-            cols:
-                (num_matched_edges,) target indices
-
-        Returns:
-            h_updated:
-                (total_nodes, hidden_nf) updated node embeddings
-        """
-
-        if rows.size(0) == 0:
-            return h
-
-        h_i = h[rows]
-        h_j = h[cols]
-
-        # Coordinate information
-        coord_diff = x[rows] - x[cols]
-
-        radial = (
-            coord_diff ** 2
-        ).sum(dim=-1, keepdim=True)
-
-        # Symmetric pair representation
-        h_s = h_i + h_j
-        h_d = h_i - h_j
-
-        # Single NN call
-        z = self.f(
-            torch.cat(
-                [
-                    h_s,
-                    h_d.abs(),
-                    radial
-                ],
-                dim=-1
-            )
-        )
-
-        # Same symmetric update to both endpoints
-        h_i_new = h_i + z
-        h_j_new = h_j + z
-
-        # Write updates back
-        h_updated = h.clone()
-
-        h_updated[rows] = h_i_new
-        h_updated[cols] = h_j_new
-
-        return h_updated
-
-
-
-###############################################################################
 # Pairwise Joint Update Layer (suggestion #4)
 ###############################################################################
 
@@ -641,7 +325,7 @@ class PairwiseSymAsymLayer(nn.Module):
         h_s = h_i + h_j                    (symmetric)
         h_d = h_i - h_j                    (antisymmetric)
         z_s = f(h_s, |h_d|, radial)      (symmetric update)
-        z_d = h_d * g(|h_d|, radial)        (antisymmetric, odd function)
+        z_d = h_d * g(h_s, |h_d|, radial)  (antisymmetric, odd function)
         h_i_new = h_i + z_s + z_d
         h_j_new = h_j + z_s - z_d
 
@@ -660,9 +344,9 @@ class PairwiseSymAsymLayer(nn.Module):
             nn.Linear(hidden_nf, hidden_nf),
         )
 
-        # f_d gate: ensures antisymmetry via z_d = h_d * g(|h_d|, radial)
+        # f_d gate sees symmetric pair context; multiplying by h_d makes z_d antisymmetric.
         self.f_d_gate = nn.Sequential(
-            nn.Linear(hidden_nf + 1, hidden_nf),
+            nn.Linear(2 * hidden_nf + 1, hidden_nf),
             act_fn,
             nn.Linear(hidden_nf, hidden_nf),
             nn.Sigmoid(),
@@ -691,7 +375,7 @@ class PairwiseSymAsymLayer(nn.Module):
         h_d = h_i - h_j
 
         z_s = self.f_s(torch.cat([h_s, h_d.abs(), radial], dim=-1))
-        gate = self.f_d_gate(torch.cat([h_d.abs(), radial], dim=-1))
+        gate = self.f_d_gate(torch.cat([h_s, h_d.abs(), radial], dim=-1))
         z_d = h_d * gate
 
         h_i_new = h_i + z_s + z_d
@@ -704,58 +388,69 @@ class PairwiseSymAsymLayer(nn.Module):
         return h_updated
 
 
-###############################################################################
-# PairwiseEGNN
-###############################################################################
+class PairwiseSymAsymBottleneckLayer(nn.Module):
+    """Symmetric/asymmetric update with narrow MLPs and a wide residual state."""
 
-class PairwiseEGNN(nn.Module):
-    """
-    EGNN variant using pairwise joint updates instead of standard MP.
-    Uses the same coloring/scheduling infrastructure but with PairwiseSymAsymLayer.
-    """
-
-    def __init__(self, in_node_nf, in_edge_nf, hidden_nf, device='cpu',
-                 act_fn=nn.SiLU(), n_layers=4, coords_weight=1.0,
-                 attention=False, node_attr=1,
-                 frame_ordering='sort_repeat', frame_scoring='atomic_number'):
-        super(PairwiseEGNN, self).__init__()
+    def __init__(
+        self,
+        hidden_nf,
+        pairwise_nf,
+        act_fn=nn.SiLU(),
+        symmetric_uses_abs_diff=True,
+        gate_uses_sum=True,
+    ):
+        super().__init__()
         self.hidden_nf = hidden_nf
-        self.device = device
-        self.n_layers = n_layers
-        self.node_attr = node_attr
-        self.frame_ordering = frame_ordering
-        self.frame_scoring = frame_scoring
+        symmetric_input_nf = hidden_nf + 1
+        gate_input_nf = hidden_nf + 1
+        if symmetric_uses_abs_diff:
+            symmetric_input_nf += hidden_nf
+        if gate_uses_sum:
+            gate_input_nf += hidden_nf
 
-        self.register_buffer("mass_table", _build_mass_table())
+        self.symmetric_uses_abs_diff = symmetric_uses_abs_diff
+        self.gate_uses_sum = gate_uses_sum
+        self.f_s = nn.Sequential(
+            nn.Linear(symmetric_input_nf, pairwise_nf),
+            act_fn,
+            nn.Linear(pairwise_nf, hidden_nf),
+        )
+        self.f_d_gate = nn.Sequential(
+            nn.Linear(gate_input_nf, pairwise_nf),
+            act_fn,
+            nn.Linear(pairwise_nf, hidden_nf),
+            nn.Sigmoid(),
+        )
 
-        self.embedding = nn.Linear(in_node_nf, hidden_nf)
-        for i in range(n_layers):
-            self.add_module(f"pairwise_{i}", PairwiseSymAsymLayer(hidden_nf, act_fn))
+    def forward(self, h, x, rows, cols):
+        if rows.size(0) == 0:
+            return h
 
-        self.node_dec = nn.Sequential(
-            nn.Linear(hidden_nf, hidden_nf), act_fn,
-            nn.Linear(hidden_nf, hidden_nf))
-        self.graph_dec = nn.Sequential(
-            nn.Linear(hidden_nf, hidden_nf), act_fn,
-            nn.Linear(hidden_nf, 1))
-        self.to(device)
+        h_i = h[rows]
+        h_j = h[cols]
+        radial = (x[rows] - x[cols]).square().sum(dim=-1, keepdim=True)
+        h_s = h_i + h_j
+        h_d = h_i - h_j
+        h_d_abs = h_d.abs()
 
-    def forward(self, h0, x, edges, edge_attr, node_mask, edge_mask, n_nodes,
-                charges=None, sparse_edges_per_layer=None):
-        if sparse_edges_per_layer is None:
-            raise ValueError("PairwiseEGNN requires sparse_edges_per_layer.")
+        symmetric_inputs = [h_s]
+        if self.symmetric_uses_abs_diff:
+            symmetric_inputs.append(h_d_abs)
+        symmetric_inputs.append(radial)
+        z_s = self.f_s(torch.cat(symmetric_inputs, dim=-1))
 
-        h = self.embedding(h0)
-        for i in range(self.n_layers):
-            sparse_rows, sparse_cols, _ = sparse_edges_per_layer[i]
-            h = self._modules[f"pairwise_{i}"](h, x, sparse_rows, sparse_cols)
+        gate_inputs = []
+        if self.gate_uses_sum:
+            gate_inputs.append(h_s)
+        gate_inputs.extend([h_d_abs, radial])
+        gate = self.f_d_gate(torch.cat(gate_inputs, dim=-1))
+        z_d = h_d * gate
 
-        h = self.node_dec(h)
-        h = h * node_mask
-        h = h.view(-1, n_nodes, self.hidden_nf)
-        h = torch.sum(h, dim=1)
-        pred = self.graph_dec(h)
-        return pred.squeeze(1)
+        h_updated = h.clone()
+        h_updated[rows] = h_i + z_s + z_d
+        h_updated[cols] = h_j + z_s - z_d
+        return h_updated
+
 
 ###############################################################################
 # HybridEGNN (n_standard_layers standard EGNN + n_pairwise_layers pairwise)
@@ -765,6 +460,8 @@ class HybridEGNN(nn.Module):
     Hybrid model:
       - first `n_standard_layers` use standard EGNN message passing
       - next `n_pairwise_layers` use pairwise updates on scheduled sparse edges
+      - `sym_asym_bottleneck` and `sym_asym_split` keep the standard hidden width
+        through pairwise updates while using `pairwise_nf` as their MLP width
 
     `sparse_edges_per_layer` must be a list of length `n_standard_layers +
     n_pairwise_layers` (i.e. one entry per total layer).  The first
@@ -780,7 +477,6 @@ class HybridEGNN(nn.Module):
     def __init__(self, in_node_nf, in_edge_nf, hidden_nf, pairwise_nf, device='cpu',
                  act_fn=nn.SiLU(), n_standard_layers=5, n_pairwise_layers=3,
                  coords_weight=1.0, attention=False, node_attr=1,
-                 frame_ordering='sort_repeat', frame_scoring='atomic_number', 
                  pairwise_layer_type='sym_asym'):
         super(HybridEGNN, self).__init__()
 
@@ -792,8 +488,6 @@ class HybridEGNN(nn.Module):
         self.n_pairwise_layers = n_pairwise_layers
         self.n_layers = n_standard_layers + n_pairwise_layers
         self.node_attr = node_attr
-        self.frame_ordering = frame_ordering
-        self.frame_scoring = frame_scoring
 
         self.register_buffer("mass_table", _build_mass_table())
 
@@ -815,17 +509,25 @@ class HybridEGNN(nn.Module):
                 )
             )
 
-        if hidden_nf != pairwise_nf:
-            self.hidden_to_pairwise = nn.Linear(hidden_nf, pairwise_nf)
-        else:
-            self.hidden_to_pairwise = nn.Identity()
+        internal_width_pairwise_types = {
+            'sym_asym_bottleneck',
+            'sym_asym_split',
+        }
+        uses_internal_width = pairwise_layer_type in internal_width_pairwise_types
 
-        # Select pairwise layer architecture
+        if uses_internal_width or hidden_nf == pairwise_nf:
+            self.hidden_to_pairwise = nn.Identity()
+        else:
+            self.hidden_to_pairwise = nn.Linear(hidden_nf, pairwise_nf)
+
+        # Select pairwise layer architecture. The bottleneck variants keep the
+        # residual stream at hidden_nf and use pairwise_nf inside their MLPs.
         pairwise_layer_types = {
-        'sym_asym': PairwiseSymAsymLayer,
-        'egcl': PairwiseEGCL,
-        'symmetric': PairwiseSymmetricLayer,
-        'joint': PairwiseJointLayer}
+            'sym_asym': PairwiseSymAsymLayer,
+            'sym_asym_bottleneck': PairwiseSymAsymBottleneckLayer,
+            'sym_asym_split': PairwiseSymAsymBottleneckLayer,
+            'egcl': PairwiseEGCL,
+        }
 
         if pairwise_layer_type not in pairwise_layer_types:
             raise ValueError(
@@ -849,6 +551,14 @@ class HybridEGNN(nn.Module):
                 attention=attention
             )
 
+            elif pairwise_layer_type in internal_width_pairwise_types:
+                pairwise_layer = pairwise_layer_class(
+                    hidden_nf,
+                    pairwise_nf,
+                    act_fn,
+                    symmetric_uses_abs_diff=pairwise_layer_type != 'sym_asym_split',
+                    gate_uses_sum=pairwise_layer_type != 'sym_asym_split',
+                )
             else:
                 pairwise_layer = pairwise_layer_class(
                 pairwise_nf,
@@ -860,15 +570,17 @@ class HybridEGNN(nn.Module):
                 pairwise_layer
                 )
 
+        readout_nf = hidden_nf if uses_internal_width else pairwise_nf
+        self.readout_nf = readout_nf
         self.node_dec = nn.Sequential(
-            nn.Linear(pairwise_nf, pairwise_nf),
+            nn.Linear(readout_nf, readout_nf),
             act_fn,
-            nn.Linear(pairwise_nf, pairwise_nf),
+            nn.Linear(readout_nf, readout_nf),
         )
         self.graph_dec = nn.Sequential(
-            nn.Linear(pairwise_nf, pairwise_nf),
+            nn.Linear(readout_nf, readout_nf),
             act_fn,
-            nn.Linear(pairwise_nf, 1),
+            nn.Linear(readout_nf, 1),
         )
 
         self.to(self.device)
@@ -943,59 +655,10 @@ class HybridEGNN(nn.Module):
         h = self.node_dec(h)
         # node_mask must be (total_nodes, 1) to broadcast correctly over hidden_nf
         h = h * node_mask
-        h = h.view(-1, n_nodes, self.pairwise_nf)
+        h = h.view(-1, n_nodes, self.readout_nf)
         h = torch.sum(h, dim=1)
         pred = self.graph_dec(h)
         return pred.squeeze(1)
-
-###############################################################################
-# SparseEGNN 
-###############################################################################
-
-class SparseEGNN(nn.Module):
-    def __init__(self, in_node_nf, in_edge_nf, hidden_nf, device='cpu',
-                 act_fn=nn.SiLU(), n_layers=4, coords_weight=1.0,
-                 attention=False, node_attr=1,
-                 frame_ordering='sort_repeat', frame_scoring='atomic_number'):
-        super(SparseEGNN, self).__init__()
-        self.hidden_nf = hidden_nf
-        self.device = device
-        self.n_layers = n_layers
-        self.node_attr = node_attr
-        self.frame_ordering = frame_ordering
-        self.frame_scoring = frame_scoring
-        self.register_buffer("mass_table", _build_mass_table())
-        self.embedding = nn.Linear(in_node_nf, hidden_nf)
-        n_node_attr = in_node_nf if node_attr else 0
-        for i in range(n_layers):
-            self.add_module("gcl_%d" % i, E_GCL_mask(
-                hidden_nf, hidden_nf, hidden_nf, edges_in_d=in_edge_nf,
-                nodes_attr_dim=n_node_attr, act_fn=act_fn, recurrent=True,
-                coords_weight=coords_weight, attention=attention))
-        self.node_dec = nn.Sequential(nn.Linear(hidden_nf, hidden_nf), act_fn,
-                                      nn.Linear(hidden_nf, hidden_nf))
-        self.graph_dec = nn.Sequential(nn.Linear(hidden_nf, hidden_nf), act_fn,
-                                       nn.Linear(hidden_nf, 1))
-        self.to(device)
-
-    def forward(self, h0, x, edges, edge_attr, node_mask, edge_mask, n_nodes,
-                charges=None, sparse_edges_per_layer=None):
-        if sparse_edges_per_layer is None:
-            raise ValueError("SparseEGNN requires sparse_edges_per_layer.")
-        h = self.embedding(h0)
-        for i in range(self.n_layers):
-            sparse_rows, sparse_cols, sparse_emask = sparse_edges_per_layer[i]
-            node_attr_i = h0 if self.node_attr else None
-            h, _, _ = self._modules["gcl_%d" % i](
-                h, [sparse_rows, sparse_cols], x, node_mask, sparse_emask,
-                edge_attr=None, node_attr=node_attr_i, n_nodes=n_nodes)
-        h = self.node_dec(h)
-        h = h * node_mask
-        h = h.view(-1, n_nodes, self.hidden_nf)
-        h = torch.sum(h, dim=1)
-        pred = self.graph_dec(h)
-        return pred.squeeze(1)
-
 
 ###############################################################################
 # Edge coloring utilities
@@ -1020,21 +683,6 @@ def _build_mass_table(max_z: int = _MAX_Z) -> torch.Tensor:
         if table[z] == 0:
             table[z] = float(z)
     return table
-
-
-def _node_scores(charges, scoring, mass_table):
-    """Compute per-node scores for frame ordering."""
-    z = charges.long().clamp(0, mass_table.size(0) - 1)
-    if scoring == "atomic_number":
-        return z.float()
-    mass = mass_table[z]
-    if scoring == "mass":
-        return mass
-    if scoring == "mass_noh":
-        mass = mass.clone(); mass[z == 1] = 0.0; return mass
-    if scoring == "penalized_h":
-        mass = mass.clone(); mass[z == 1] = -1.0; return mass
-    raise ValueError(f"Unknown frame_scoring='{scoring}'.")
 
 
 def _unique_undirected_pairs(edge_index):
@@ -1127,15 +775,12 @@ def _greedy_pair_coloring(pairs):
     return colors
 
 
-def _color_masks_single(edge_index, use_vizing=True):
-    """Returns per-color boolean masks over directed edges."""
+def _color_masks_single(edge_index):
+    """Return Vizing edge-color masks over directed edges."""
     pairs, edge_to_pair = _unique_undirected_pairs(edge_index)
     if len(pairs) == 0:
         return []
-    if use_vizing:
-        pair_colors = _vizing_heuristic_coloring(pairs)
-    else:
-        pair_colors = _greedy_pair_coloring(pairs)
+    pair_colors = _vizing_heuristic_coloring(pairs)
     num_colors = max(pair_colors) + 1
     pair_colors_t = torch.tensor(pair_colors, dtype=torch.long)
     edge_colors = pair_colors_t[edge_to_pair]
@@ -1146,169 +791,43 @@ def _color_masks_single(edge_index, use_vizing=True):
 # Suggestion #2: mass_product scoring 
 ###############################################################################
 
-def _score_color_classes(
-    color_masks,
-    edge_index,
-    node_scores,
-    positions=None,
-    scoring_method='additive',
-):
-    """
-    Score each color class for ordering.
-
-    scoring_method:
-        'additive':
-            Mean of (score_i + score_j) per edge.
-
-        'mass_product':
-            Sum of (mass_i * mass_j) per edge.
-
-        'mass_product_distance':
-            Sum of (mass_i * mass_j / distance_ij) per edge.
-    """
+def _score_color_classes(color_masks, edge_index, masses, positions):
+    """Score each color by the mean endpoint-mass product divided by distance."""
     rows, cols = edge_index
     scores = []
-
     for mask in color_masks:
         m = mask.bool()
-
         if m.sum().item() == 0:
             scores.append(float("-inf"))
             continue
-
-        # !!!can change mean to sum!!!
-        if scoring_method == 'mass_product':
-            score = (
-                node_scores[rows[m]] *
-                node_scores[cols[m]]
-            ).mean().item()
-
-        elif scoring_method == 'mass_product_distance':
-            if positions is None:
-                raise ValueError(
-                    "positions must be provided for "
-                    "'mass_product_distance' scoring."
-                )
-
-            # Pairwise Euclidean distances
-            distances = torch.norm(
-                positions[rows[m]] - positions[cols[m]],
-                dim=-1
-            )
-
-            # Avoid division by zero
-            distances = distances.clamp_min(1e-8)
-
-            score = (
-                node_scores[rows[m]] *
-                node_scores[cols[m]] /
-                distances
-            ).sum().item()
-
-        else:
-            score = (
-                node_scores[rows[m]] +
-                node_scores[cols[m]]
-            ).mean().item()
-
-        scores.append(score)
-
+        distances = torch.norm(positions[rows[m]] - positions[cols[m]], dim=-1)
+        pair_scores = masses[rows[m]] * masses[cols[m]] / distances.clamp_min(1e-8)
+        scores.append(pair_scores.mean().item())
     return scores
-
-###############################################################################
-# Suggestion #3: K/2 repeat scheduling
-###############################################################################
-
-def _sandwich_order(sorted_colors):
-    out, lo, hi, take_low = [], 0, len(sorted_colors) - 1, True
-    while lo <= hi:
-        if take_low:
-            out.append(sorted_colors[lo]); lo += 1
-        else:
-            out.append(sorted_colors[hi]); hi -= 1
-        take_low = not take_low
-    return out
-
 
 def build_frame_schedule_single(
     edge_index,
     charges,
     positions,
     n_layers,
-    frame_ordering,
-    frame_scoring,
     mass_table,
-    use_vizing=True
+    color_masks=None,
 ):
-    """
-    Build coloring + schedule for a single graph.
-
-    frame_ordering options:
-        'sort_repeat':     sort colors by score ascending, cycle
-        'half_repeat':     use K/2 colors sorted descending, repeat twice (suggestion #3)
-        'sandwich_*':      interleave low/high scored colors
-
-    frame_scoring options:
-        'atomic_number', 'mass', 'mass_noh', 'penalized_h': per-node scores
-        'mass_product': per-edge product scoring (suggestion #2)
-    """
-    scoring_override = {
-        "sandwich_atomic": "atomic_number",
-        "sandwich_mass": "mass",
-        "sandwich_mass_noh": "mass_noh",
-        "sandwich_penalized_h": "penalized_h",
-    }
-
-    # Determine node scoring
-    if frame_scoring == 'mass_product':
-        node_scoring = 'mass'
-        color_scoring_method = 'mass_product'
-
-    elif frame_scoring == 'mass_product_distance':
-        node_scoring = 'mass'
-        color_scoring_method = 'mass_product_distance'
-
-    else:
-        node_scoring = scoring_override.get(frame_ordering, frame_scoring)
-        color_scoring_method = 'additive'
-
-    ns = _node_scores(charges, node_scoring, mass_table)
-    color_masks = _color_masks_single(edge_index, use_vizing=use_vizing)
+    """Vizing-color edges, select top K by mean mass-product/distance, order ascending."""
+    z = charges.long().clamp(0, mass_table.size(0) - 1)
+    masses = mass_table.to(z.device)[z]
+    if color_masks is None:
+        color_masks = _color_masks_single(edge_index)
 
     if not color_masks:
         raise ValueError("No edges found — cannot build frame schedule.")
 
-    scores = _score_color_classes(
-    color_masks,
-    edge_index,
-    ns,
-    positions=positions,
-    scoring_method=color_scoring_method,
-)
-
-    if frame_ordering == 'sort_repeat':
-        sorted_colors = sorted(range(len(scores)), key=lambda c: (scores[c], c))
-        base = sorted_colors
-
-    elif frame_ordering == 'half_repeat':
-        # Suggestion #3: use K/2 unique colors, repeat the sequence twice
-        # Sort ascending so lightest pairs come first, heaviest come later
-        sorted_colors = sorted(range(len(scores)), key=lambda c: (scores[c], c))
-        half_k = max(1, n_layers // 2)
-        # Take at most half_k colors (or all if fewer available)
-        base_half = sorted_colors[:min(half_k, len(sorted_colors))]
-        # Repeat twice
-        schedule = (base_half * 2)[:n_layers]
-        return color_masks, schedule
-
-    elif frame_ordering in scoring_override:
-        sorted_colors = sorted(range(len(scores)), key=lambda c: (scores[c], c))
-        base = _sandwich_order(sorted_colors)
-
-    else:
-        raise ValueError(f"Unsupported frame_ordering='{frame_ordering}'.")
-
-    schedule = [base[t % len(base)] for t in range(n_layers)]
+    scores = _score_color_classes(color_masks, edge_index, masses, positions)
+    selected = sorted(range(len(scores)), key=lambda c: (-scores[c], c))[:n_layers]
+    ordered = sorted(selected, key=lambda c: (scores[c], c))
+    if not ordered:
+        raise ValueError("At least one pairwise layer is required to build a frame schedule.")
+    schedule = ordered + [ordered[-1]] * (n_layers - len(ordered))
     return color_masks, schedule
 
 
@@ -1319,57 +838,75 @@ def build_frame_schedule_single(
 def precompute_molecule_colorings(
     dataloaders: Dict,
     n_layers: int,
-    frame_ordering: str,
-    frame_scoring: str,
-    use_vizing_coloring: bool = True,
+    active_layer_start: int = 0,
 ) -> Dict[tuple, Dict[str, List[torch.Tensor]]]:
     """
-    Precompute edge colorings for all unique molecules in the dataloaders.
+    Precompute the fixed Vizing/top-K schedule for each unique molecule geometry.
 
     For HybridEGNN, pass n_layers = n_standard_layers + n_pairwise_layers so
     that the returned cache entries have one schedule slot per total layer.
     The standard-layer slots will simply be unused at inference time.
+    active_layer_start marks the first pairwise layer; preceding dense-layer
+    slots are left empty.
     """
     mass_table = _build_mass_table()
     cache: Dict[tuple, Dict[str, List[torch.Tensor]]] = {}
+    if not 0 <= active_layer_start <= n_layers:
+        raise ValueError('active_layer_start must be between zero and n_layers')
+    start = active_layer_start
+    # Every input here is a complete graph with the same row-major edge order.
+    # Its coloring depends on n_real and the fixed coloring algorithm only,
+    # not on charges or coordinates. Keep templates local to this invocation.
+    topology_templates = {}
+    started = last_report = time.perf_counter()
+    visited = 0
 
-    for loader in dataloaders.values():
+    for split, loader in dataloaders.items():
+        print(f'Preparing {split} coloring schedules...', flush=True)
         for data in loader:
             batch_size, n_nodes, _ = data['positions'].size()
             charges_batch = data['charges']
             atom_mask_batch = data['atom_mask']
 
             for g in range(batch_size):
+                visited += 1
                 n_real = int(atom_mask_batch[g].sum().item())
                 if n_real < 2:
                     continue
 
                 charges_g = charges_batch[g, :n_real].long().view(-1)
                 positions_g = data['positions'][g, :n_real]
-                cache_key = tuple(charges_g.tolist())
+                cache_key = _molecule_cache_key(charges_g, positions_g)
                 if cache_key in cache:
                     continue
 
-                idx_i = torch.arange(n_real).unsqueeze(1).expand(n_real, n_real).reshape(-1)
-                idx_j = torch.arange(n_real).unsqueeze(0).expand(n_real, n_real).reshape(-1)
-                no_self = idx_i != idx_j
-                local_rows_t = idx_i[no_self]
-                local_cols_t = idx_j[no_self]
+                if n_real not in topology_templates:
+                    idx_i = torch.arange(n_real).unsqueeze(1).expand(n_real, n_real).reshape(-1)
+                    idx_j = torch.arange(n_real).unsqueeze(0).expand(n_real, n_real).reshape(-1)
+                    no_self = idx_i != idx_j
+                    local_rows_t = idx_i[no_self]
+                    local_cols_t = idx_j[no_self]
+                    masks = _color_masks_single((local_rows_t, local_cols_t))
+                    topology_templates[n_real] = (local_rows_t, local_cols_t, masks)
+                local_rows_t, local_cols_t, template_masks = topology_templates[n_real]
 
                 color_masks, schedule = build_frame_schedule_single(
                     edge_index=(local_rows_t, local_cols_t),
                     charges=charges_g,
                     positions=positions_g,
-                    n_layers=n_layers,
-                    frame_ordering=frame_ordering,
-                    frame_scoring=frame_scoring,
+                    n_layers=n_layers - start,
                     mass_table=mass_table,
-                    use_vizing=use_vizing_coloring,
+                    color_masks=template_masks,
                 )
 
                 layer_rows, layer_cols, layer_counts = [], [], []
                 for layer_idx in range(n_layers):
-                    color_idx = schedule[layer_idx]
+                    if layer_idx < start:
+                        layer_rows.append(torch.empty(0, dtype=torch.long))
+                        layer_cols.append(torch.empty(0, dtype=torch.long))
+                        layer_counts.append(0)
+                        continue
+                    color_idx = schedule[layer_idx - start]
                     mask = color_masks[color_idx]
                     active_rows = local_rows_t[mask].contiguous()
                     active_cols = local_cols_t[mask].contiguous()
@@ -1382,15 +919,26 @@ def precompute_molecule_colorings(
                     "cols": layer_cols,
                     "counts": layer_counts,
                 }
+            now = time.perf_counter()
+            if now - last_report >= 10:
+                print(f'Coloring schedules: {visited:,} molecules scanned, '
+                      f'{len(cache):,} unique schedules, '
+                      f'{len(topology_templates)} topology templates; '
+                      f'{now - started:.1f}s elapsed', flush=True)
+                last_report = now
 
-    print(f"Precomputed colorings for {len(cache)} unique molecules")
+    print(f'Precomputed colorings for {len(cache):,} unique molecules using '
+          f'{len(topology_templates)} topology templates in '
+          f'{time.perf_counter() - started:.1f}s', flush=True)
     return cache
 
 
 def assemble_batch_sparse_edges(
     coloring_cache, charges_batch, atom_mask_batch,
-    n_nodes, n_layers, device,
+    n_nodes, n_layers, device, positions_batch,
 ):
+    if positions_batch is None:
+        raise ValueError("positions_batch is required for geometry-ranked coloring schedules.")
     if charges_batch.dim() == 3 and charges_batch.size(-1) == 1:
         charges_batch = charges_batch.squeeze(-1)
     batch_size = charges_batch.size(0)
@@ -1401,9 +949,12 @@ def assemble_batch_sparse_edges(
         if n_real < 2:
             continue
         charges_g = charges_batch[g, :n_real].long().view(-1)
-        cache_key = tuple(charges_g.tolist())
+        positions_g = positions_batch[g, :n_real]
+        cache_key = _molecule_cache_key(charges_g, positions_g)
         if cache_key not in coloring_cache:
-            raise RuntimeError(f"Cache miss for charges={cache_key}")
+            raise RuntimeError(
+                "Coloring schedule cache miss for the current molecule geometry."
+            )
         groups.setdefault(cache_key, []).append(g)
 
     per_layer_rows_cpu = [[] for _ in range(n_layers)]
@@ -1433,3 +984,16 @@ def assemble_batch_sparse_edges(
         edge_mask = torch.ones(rows.size(0), 1, dtype=torch.float32, device=device)
         sparse_edges.append((rows, cols, edge_mask))
     return sparse_edges
+
+
+
+def _molecule_cache_key(charges: torch.Tensor, positions: torch.Tensor) -> str:
+    """Return a stable key for one molecular graph and its 3-D geometry."""
+    charges_cpu = charges.detach().to(device="cpu", dtype=torch.int64).contiguous()
+    positions_cpu = positions.detach().to(device="cpu", dtype=torch.float32).contiguous()
+
+    digest = hashlib.sha256()
+    digest.update(np.asarray(charges_cpu.numpy(), dtype=np.int64).tobytes())
+    digest.update(np.asarray(positions_cpu.numpy(), dtype=np.float32).tobytes())
+    digest.update(str(tuple(positions_cpu.shape)).encode("ascii"))
+    return digest.hexdigest()

@@ -4,12 +4,23 @@ from qm9.args import init_argparse
 from qm9.data.collate import collate_fn
 import torch
 
-def retrieve_dataloaders(batch_size, num_workers=1):
+def retrieve_dataloaders(batch_size, num_workers=1, num_train=-1, num_valid=-1,
+                         num_test=-1, rebuild_dataset=False):
+    """Load standard QM9 splits, optionally keeping the first N of each split.
+
+    -1 means the full standard split. Limits never modify the processed files.
+    rebuild_dataset explicitly regenerates old (possibly truncated) caches.
+    """
+    split_limits = {'train': num_train, 'valid': num_valid, 'test': num_test}
+    for split, limit in split_limits.items():
+        if limit != -1 and limit < 1:
+            raise ValueError(f'{split} sample limit must be -1 or positive.')
     # Initialize dataloader
     args = init_argparse('qm9')
     args, datasets, num_species, charge_scale = initialize_datasets(args, args.datadir, 'qm9',
                                                                     subtract_thermo=args.subtract_thermo,
-                                                                    force_download=args.force_download
+                                                                    force_download=rebuild_dataset or args.force_download,
+                                                                    split_limits=split_limits,
                                                                     )
     qm9_to_eV = {'U0': 27.2114, 'U': 27.2114, 'G': 27.2114, 'H': 27.2114, 'zpve': 27211.4, 'gap': 27.2114, 'homo': 27.2114,
                  'lumo': 27.2114}
