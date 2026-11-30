@@ -1,11 +1,13 @@
 from models.gcl import E_GCL, unsorted_segment_sum
 import torch
 from torch import nn
+from torch.nn import functional as F
 from typing import Dict, List, Tuple
 import hashlib
 import time
 
 import numpy as np
+from qm9.learned_frames import FrameSelector, weighted_pair_update, single_frame_pair_update
 
 
 class E_GCL_mask(E_GCL):
@@ -18,10 +20,28 @@ class E_GCL_mask(E_GCL):
         self.act_fn = act_fn
 
     def forward(self, h, edge_index, coord, node_mask, edge_mask,
-                edge_attr=None, node_attr=None, n_nodes=None):
+                edge_attr=None, node_attr=None, n_nodes=None, radial=None,
+                fast_path=False):
         row, col = edge_index
-        radial, coord_diff = self.coord2radial(edge_index, coord)
-        edge_feat = self.edge_model(h[row], h[col], radial, edge_attr)
+        if radial is None:
+            radial, _ = self.coord2radial(edge_index, coord)
+        if fast_path:
+            # Distribute the first affine map over its concatenated inputs.
+            # Node projections are shared by every incident edge; the learned
+            # matrix, bias, nonlinearities and attention are unchanged.
+            first = self.edge_mlp[0]
+            width = h.shape[-1]
+            source = F.linear(h, first.weight[:, :width])
+            target = F.linear(h, first.weight[:, width:2 * width])
+            geometry = radial if edge_attr is None else torch.cat((radial, edge_attr), dim=-1)
+            edge_feat = source[row] + target[col]
+            edge_feat = edge_feat + F.linear(geometry, first.weight[:, 2 * width:], first.bias)
+            for index in range(1, len(self.edge_mlp)):
+                edge_feat = self.edge_mlp[index](edge_feat)
+            if self.attention:
+                edge_feat = edge_feat * self.att_mlp(edge_feat)
+        else:
+            edge_feat = self.edge_model(h[row], h[col], radial, edge_attr)
         edge_feat = edge_feat * edge_mask
         h, agg = self.node_model(h, edge_index, edge_feat, node_attr)
         return h, coord, edge_attr
@@ -319,6 +339,24 @@ class PairwiseEGCL(nn.Module):
 # !!!It is possible to use less NN calls for more speedup. Do not need message and update NNs, since no aggregation.!!!
 # !!!Need to edit pairwise nn, it uses the same dimension for standard and pairwise.!!!
 
+class SelectedPairEGNNResidual(PairwiseEGCL):
+    """Standard E_GCL node residuals on one matching, without aggregation.
+
+    Match E_GCL's receiver-first convention: edge_model(h_i,h_j) feeds node i.
+    Both directions use the same pre-update states. No coordinates are updated.
+    """
+    def __init__(self, state_nf, mlp_nf, act_fn=nn.SiLU(), attention=False):
+        super().__init__(state_nf, state_nf, mlp_nf, act_fn=act_fn,
+                         recurrent=False, attention=attention)
+
+    def forward(self, h_i, h_j, radial):
+        left = torch.cat((h_i, h_j), dim=0)
+        right = torch.cat((h_j, h_i), dim=0)
+        messages = self.edge_model(left, right, torch.cat((radial, radial), dim=0))
+        delta = self.node_mlp(torch.cat((left, messages), dim=-1))
+        return delta.chunk(2, dim=0)
+
+
 class PairwiseSymAsymLayer(nn.Module):
     """
     Both endpoints update simultaneously from the same pre-update state:
@@ -333,9 +371,12 @@ class PairwiseSymAsymLayer(nn.Module):
     Nodes NOT in the matching pass through unchanged.
     """
 
-    def __init__(self, hidden_nf, act_fn=nn.SiLU()):
+    def __init__(self, hidden_nf, act_fn=nn.SiLU(), gate_activation='sigmoid', antisymmetric_basis='difference'):
         super(PairwiseSymAsymLayer, self).__init__()
         self.hidden_nf = hidden_nf
+        if gate_activation not in ('sigmoid', 'identity') or antisymmetric_basis not in ('difference', 'sign'):
+            raise ValueError('Invalid sym/asym gate activation or antisymmetric basis.')
+        self.antisymmetric_basis = antisymmetric_basis
 
         # f_s: symmetric MLP. Input: h_s + |h_d| + radial = 2*hidden_nf + 1
         self.f_s = nn.Sequential(
@@ -344,15 +385,15 @@ class PairwiseSymAsymLayer(nn.Module):
             nn.Linear(hidden_nf, hidden_nf),
         )
 
-        # f_d gate sees symmetric pair context; multiplying by h_d makes z_d antisymmetric.
+        # The gate sees symmetric context. h_d or sign(h_d) makes z_d antisymmetric.
         self.f_d_gate = nn.Sequential(
             nn.Linear(2 * hidden_nf + 1, hidden_nf),
             act_fn,
             nn.Linear(hidden_nf, hidden_nf),
-            nn.Sigmoid(),
+            nn.Sigmoid() if gate_activation == 'sigmoid' else nn.Identity(),
         )
 
-    def forward(self, h, x, rows, cols):
+    def forward(self, h, x, rows, cols, edge_weights=None):
         """
         Args:
             h:    (total_nodes, hidden_nf) node embeddings
@@ -376,10 +417,20 @@ class PairwiseSymAsymLayer(nn.Module):
 
         z_s = self.f_s(torch.cat([h_s, h_d.abs(), radial], dim=-1))
         gate = self.f_d_gate(torch.cat([h_s, h_d.abs(), radial], dim=-1))
-        z_d = h_d * gate
+        z_d = (h_d.sign() if self.antisymmetric_basis == 'sign' else h_d) * gate
+
+        if edge_weights is not None:
+            if hasattr(self, 'egnn_update'):
+                raise ValueError('Added EGNN branch requires one unweighted matching.')
+            return weighted_pair_update(h, rows, cols, z_s + z_d, z_s - z_d, edge_weights)
 
         h_i_new = h_i + z_s + z_d
         h_j_new = h_j + z_s - z_d
+
+        if hasattr(self, 'egnn_update'):
+            delta_i, delta_j = self.egnn_update(h_i, h_j, radial)
+            h_i_new = h_i_new + delta_i
+            h_j_new = h_j_new + delta_j
 
         h_updated = h.clone()
         h_updated[rows] = h_i_new
@@ -389,7 +440,12 @@ class PairwiseSymAsymLayer(nn.Module):
 
 
 class PairwiseSymAsymBottleneckLayer(nn.Module):
-    """Symmetric/asymmetric update with narrow MLPs and a wide residual state."""
+    """Narrow update MLPs with a wide state; optional unrestricted/sign gate.
+
+    The sign option changes only the antisymmetric multiplier, not the MLP
+    inputs. torch.sign has zero derivative; gradients still flow through the
+    context-dependent gate, symmetric branch, and residual state.
+    """
 
     def __init__(
         self,
@@ -398,9 +454,14 @@ class PairwiseSymAsymBottleneckLayer(nn.Module):
         act_fn=nn.SiLU(),
         symmetric_uses_abs_diff=True,
         gate_uses_sum=True,
+        gate_activation='sigmoid',
+        antisymmetric_basis='difference',
     ):
         super().__init__()
         self.hidden_nf = hidden_nf
+        if gate_activation not in ('sigmoid', 'identity') or antisymmetric_basis not in ('difference', 'sign'):
+            raise ValueError('Invalid sym/asym gate activation or antisymmetric basis.')
+        self.antisymmetric_basis = antisymmetric_basis
         symmetric_input_nf = hidden_nf + 1
         gate_input_nf = hidden_nf + 1
         if symmetric_uses_abs_diff:
@@ -419,16 +480,10 @@ class PairwiseSymAsymBottleneckLayer(nn.Module):
             nn.Linear(gate_input_nf, pairwise_nf),
             act_fn,
             nn.Linear(pairwise_nf, hidden_nf),
-            nn.Sigmoid(),
+            nn.Sigmoid() if gate_activation == 'sigmoid' else nn.Identity(),
         )
 
-    def forward(self, h, x, rows, cols):
-        if rows.size(0) == 0:
-            return h
-
-        h_i = h[rows]
-        h_j = h[cols]
-        radial = (x[rows] - x[cols]).square().sum(dim=-1, keepdim=True)
+    def pair_updates(self, h_i, h_j, radial):
         h_s = h_i + h_j
         h_d = h_i - h_j
         h_d_abs = h_d.abs()
@@ -444,12 +499,71 @@ class PairwiseSymAsymBottleneckLayer(nn.Module):
             gate_inputs.append(h_s)
         gate_inputs.extend([h_d_abs, radial])
         gate = self.f_d_gate(torch.cat(gate_inputs, dim=-1))
-        z_d = h_d * gate
+        z_d = (h_d.sign() if self.antisymmetric_basis == 'sign' else h_d) * gate
+        return z_s, z_d
+
+    def forward(self, h, x, rows, cols, edge_weights=None):
+        if rows.size(0) == 0:
+            return h
+        h_i, h_j = h[rows], h[cols]
+        radial = (x[rows] - x[cols]).square().sum(dim=-1, keepdim=True)
+        z_s, z_d = self.pair_updates(h_i, h_j, radial)
+
+        if edge_weights is not None:
+            if hasattr(self, 'egnn_update'):
+                raise ValueError('Added EGNN branch requires one unweighted matching.')
+            return weighted_pair_update(h, rows, cols, z_s + z_d, z_s - z_d, edge_weights)
 
         h_updated = h.clone()
-        h_updated[rows] = h_i + z_s + z_d
-        h_updated[cols] = h_j + z_s - z_d
+        h_i_new = h_i + z_s + z_d
+        h_j_new = h_j + z_s - z_d
+        if hasattr(self, 'egnn_update'):
+            delta_i, delta_j = self.egnn_update(h_i, h_j, radial)
+            h_i_new = h_i_new + delta_i
+            h_j_new = h_j_new + delta_j
+        h_updated[rows] = h_i_new
+        h_updated[cols] = h_j_new
         return h_updated
+
+
+class PairwiseMixedOddLayer(PairwiseSymAsymBottleneckLayer):
+    """Bounded shared update and odd channel mixing, with a wide residual state."""
+    symmetric_scale = 0.1
+    antisymmetric_scale = 0.1
+
+    def __init__(self, hidden_nf, pairwise_nf, act_fn=nn.SiLU(), **kwargs):
+        if kwargs.get('gate_activation', 'sigmoid') != 'sigmoid' or kwargs.get('antisymmetric_basis', 'difference') != 'difference':
+            raise ValueError('Mixed-odd defines its own tanh gate and difference basis.')
+        super().__init__(hidden_nf, pairwise_nf, act_fn, **kwargs)
+        self.f_d_gate = nn.Sequential(
+            nn.Linear(2 * hidden_nf + 1, pairwise_nf), act_fn,
+            nn.Linear(pairwise_nf, pairwise_nf), nn.Tanh())
+        self.difference_in = nn.Linear(hidden_nf, pairwise_nf, bias=False)
+        self.difference_out = nn.Linear(pairwise_nf, hidden_nf, bias=False)
+
+    def pair_updates(self, h_i, h_j, radial):
+        difference = h_i - h_j
+        context = torch.cat(((h_i + h_j) * 0.5, difference.abs(), radial), dim=-1)
+        z_s = self.symmetric_scale * torch.tanh(self.f_s(context))
+        odd_hidden = torch.tanh(self.difference_in(difference))
+        z_d = self.antisymmetric_scale * torch.tanh(
+            self.difference_out(odd_hidden * self.f_d_gate(context)))
+        return z_s, z_d
+
+
+class PairwiseBoundedSignedLayer(PairwiseSymAsymBottleneckLayer):
+    """Original symmetric update, with difference multiplier in [0.5, 1.5]."""
+    antisymmetric_scale = 0.25
+
+    def __init__(self, hidden_nf, pairwise_nf, act_fn=nn.SiLU(), **kwargs):
+        if kwargs.get('gate_activation', 'sigmoid') != 'sigmoid' or kwargs.get('antisymmetric_basis', 'difference') != 'difference':
+            raise ValueError('Bounded-signed defines its own tanh gate and difference basis.')
+        super().__init__(hidden_nf, pairwise_nf, act_fn, **kwargs)
+        self.f_d_gate[-1] = nn.Tanh()
+
+    def pair_updates(self, h_i, h_j, radial):
+        z_s, z_d = super().pair_updates(h_i, h_j, radial)
+        return z_s, self.antisymmetric_scale * z_d
 
 
 ###############################################################################
@@ -472,17 +586,47 @@ class HybridEGNN(nn.Module):
     Callers should build the schedule with:
         n_layers = n_standard_layers + n_pairwise_layers
     so that `assemble_batch_sparse_edges` returns a list of the right length.
+
+    Omitting `frame_selection` (or setting it to 'fixed') uses the previous
+    deterministic schedule and creates no learnable frame selectors.
+    With `frame_selection='learned_gumbel'`, supply `frame_candidates` instead
+    of a fixed schedule. During training, each layer samples one frame per
+    molecule using hard Gumbel-softmax; at evaluation it picks the highest-
+    probability frame. The straight-through gradient uses the relaxed softmax.
+    During training, candidate updates are evaluated together for this gradient,
+    but only the sampled frame contributes to the forward result. Evaluation
+    computes updates only for the chosen frame. The graph state remains wide
+    for bottleneck variants; the external projection changes width once.
     """
 
     def __init__(self, in_node_nf, in_edge_nf, hidden_nf, pairwise_nf, device='cpu',
                  act_fn=nn.SiLU(), n_standard_layers=5, n_pairwise_layers=3,
                  coords_weight=1.0, attention=False, node_attr=1,
-                 pairwise_layer_type='sym_asym'):
+                 pairwise_layer_type='sym_asym', frame_selection='fixed',
+                 selector_hidden_nf=16, frame_temperature=1.0, pairwise_egnn_update=False,
+                 pairwise_gate_activation='sigmoid', pairwise_antisymmetric_basis='difference',
+                 fast_path=False):
         super(HybridEGNN, self).__init__()
 
         self.hidden_nf = hidden_nf
         self.pairwise_nf = pairwise_nf
+        # This execution option adds no parameters or buffers. Existing
+        # checkpoints load unchanged and legacy execution remains the default.
+        self.fast_path = bool(fast_path)
         self.pairwise_layer_type = pairwise_layer_type
+        self.pairwise_egnn_update = pairwise_egnn_update
+        if pairwise_layer_type == 'egcl' and (pairwise_gate_activation != 'sigmoid' or pairwise_antisymmetric_basis != 'difference'):
+            raise ValueError('Gate/basis options require a sym/asym layer.')
+        if pairwise_egnn_update and (frame_selection not in ('fixed', 'learned_gumbel_single')
+                                     or pairwise_layer_type == 'egcl' or node_attr or in_edge_nf):
+            raise ValueError('Added pairwise EGNN requires a fixed/single matching, sym/asym layer, node_attr=0 and in_edge_nf=0.')
+        if frame_selection not in {'fixed', 'learned_gumbel', 'learned_gumbel_single', 'legacy_soft_mixture'}:
+            raise ValueError('Unknown frame_selection mode: ' + frame_selection)
+        if frame_selection != 'fixed' and pairwise_layer_type == 'egcl':
+            raise ValueError('learned_gumbel requires a symmetric/asymmetric pairwise layer.')
+        self.frame_selection = frame_selection
+        self.last_frame_weights = ()
+        self.last_frame_probabilities = ()
         self.device = device
         self.n_standard_layers = n_standard_layers
         self.n_pairwise_layers = n_pairwise_layers
@@ -512,6 +656,8 @@ class HybridEGNN(nn.Module):
         internal_width_pairwise_types = {
             'sym_asym_bottleneck',
             'sym_asym_split',
+            'sym_asym_mixed_odd',
+            'sym_asym_bounded_signed',
         }
         uses_internal_width = pairwise_layer_type in internal_width_pairwise_types
 
@@ -526,6 +672,8 @@ class HybridEGNN(nn.Module):
             'sym_asym': PairwiseSymAsymLayer,
             'sym_asym_bottleneck': PairwiseSymAsymBottleneckLayer,
             'sym_asym_split': PairwiseSymAsymBottleneckLayer,
+            'sym_asym_mixed_odd': PairwiseMixedOddLayer,
+            'sym_asym_bounded_signed': PairwiseBoundedSignedLayer,
             'egcl': PairwiseEGCL,
         }
 
@@ -558,17 +706,23 @@ class HybridEGNN(nn.Module):
                     act_fn,
                     symmetric_uses_abs_diff=pairwise_layer_type != 'sym_asym_split',
                     gate_uses_sum=pairwise_layer_type != 'sym_asym_split',
+                    gate_activation=pairwise_gate_activation,
+                    antisymmetric_basis=pairwise_antisymmetric_basis,
                 )
             else:
                 pairwise_layer = pairwise_layer_class(
-                pairwise_nf,
-                act_fn
-                )
+                    pairwise_nf, act_fn,
+                    gate_activation=pairwise_gate_activation,
+                    antisymmetric_basis=pairwise_antisymmetric_basis)
 
             self.add_module(
                 f"pairwise_{i}",
                 pairwise_layer
                 )
+            if frame_selection != 'fixed':
+                self.add_module(f'frame_selector_{i}', FrameSelector(
+                    hidden_nf if uses_internal_width else pairwise_nf,
+                    selector_hidden_nf, frame_temperature))
 
         readout_nf = hidden_nf if uses_internal_width else pairwise_nf
         self.readout_nf = readout_nf
@@ -583,12 +737,22 @@ class HybridEGNN(nn.Module):
             nn.Linear(readout_nf, 1),
         )
 
+        # Initialize extra branches last: common parameters are bitwise equal
+        # for the same seed with the option off/on.
+        if pairwise_egnn_update:
+            for i in range(n_pairwise_layers):
+                self._modules[f'pairwise_{i}'].egnn_update = SelectedPairEGNNResidual(
+                    readout_nf, pairwise_nf, act_fn=act_fn, attention=attention)
+
         self.to(self.device)
 
     def forward(self, h0, x, edges, edge_attr, node_mask, edge_mask, n_nodes,
-                charges=None, sparse_edges_per_layer=None):
+                charges=None, sparse_edges_per_layer=None, frame_candidates=None):
 
-        if self.n_pairwise_layers > 0:
+        if self.n_pairwise_layers > 0 and self.frame_selection != 'fixed':
+            if frame_candidates is None:
+                raise ValueError('Learned frame selection requires frame_candidates.')
+        elif self.n_pairwise_layers > 0:
             if sparse_edges_per_layer is None:
                 raise ValueError("HybridEGNN requires sparse_edges_per_layer for pairwise layers.")
 
@@ -604,24 +768,72 @@ class HybridEGNN(nn.Module):
 
         h = self.embedding(h0)
 
+        # Coordinates stay fixed throughout this model. The caller may supply
+        # only nonzero-mask edges through the existing edge arguments, avoiding
+        # padded/self-edge work without any GPU boolean-index synchronization.
+        standard_radial = None
+        if self.fast_path and self.n_standard_layers:
+            rows, cols = edges
+            standard_radial = (x[rows] - x[cols]).square().sum(dim=-1, keepdim=True)
+        if self.fast_path and frame_candidates is not None and 'padded_rows' in frame_candidates:
+            # Cache geometry only for this forward, retaining coordinate
+            # gradients and avoiding stale autograd graphs in the batch cache.
+            frame_candidates = dict(frame_candidates)
+            frame_rows, frame_cols = frame_candidates['padded_rows'], frame_candidates['padded_cols']
+            frame_candidates['padded_radial'] = (
+                x[frame_rows] - x[frame_cols]).square().sum(dim=-1, keepdim=True)
+
         # Full standard EGNN layers (use dense edges; sparse entries are ignored)
         for i in range(self.n_standard_layers):
             if self.node_attr:
                 h, _, _ = self._modules[f"gcl_{i}"](
                     h, edges, x, node_mask, edge_mask,
-                    edge_attr=edge_attr, node_attr=h0, n_nodes=n_nodes
+                    edge_attr=edge_attr, node_attr=h0, n_nodes=n_nodes,
+                    radial=standard_radial, fast_path=self.fast_path
                 )
             else:
                 h, _, _ = self._modules[f"gcl_{i}"](
                     h, edges, x, node_mask, edge_mask,
-                    edge_attr=edge_attr, node_attr=None, n_nodes=n_nodes
+                    edge_attr=edge_attr, node_attr=None, n_nodes=n_nodes,
+                    radial=standard_radial, fast_path=self.fast_path
                 )
 
         h = self.hidden_to_pairwise(h)
 
         # FIX: index pairwise entries starting at n_standard_layers, not 0
         # Pairwise layers
+        frame_weights = []
+        frame_probabilities = []
         for i in range(self.n_pairwise_layers):
+            if getattr(self, 'dense_pairwise_message_passing', False):
+                h = self._modules[f'pairwise_{i}'](h, x, node_mask, n_nodes)
+                continue
+            if self.frame_selection != 'fixed':
+                original_h = h
+                if getattr(self, 'gradient_isolated', False):
+                    h = h.detach()
+                selector = self._modules[f'frame_selector_{i}']
+                hard_selection = self.frame_selection in ('learned_gumbel', 'learned_gumbel_single')
+                weights = selector(h, x, frame_candidates, hard=hard_selection)
+                if self.frame_selection == 'learned_gumbel_single':
+                    h = single_frame_pair_update(
+                        self._modules[f'pairwise_{i}'], h, x, frame_candidates, weights)
+                else:
+                    edge_weights = weights.reshape(-1)[frame_candidates['frame_index']]
+                    if hard_selection and not self.training:
+                        selected_edges = edge_weights > 0.5
+                        h = self._modules[f'pairwise_{i}'](
+                            h, x, frame_candidates['rows'][selected_edges],
+                            frame_candidates['cols'][selected_edges])
+                    else:
+                        h = self._modules[f'pairwise_{i}'](
+                            h, x, frame_candidates['rows'], frame_candidates['cols'],
+                            edge_weights=edge_weights)
+                if getattr(self, 'gradient_isolated', False):
+                    h = original_h + (h - original_h.detach())
+                frame_weights.append(weights.detach())
+                frame_probabilities.append(selector.last_probabilities)
+                continue
 
             sparse_rows, sparse_cols, _ = sparse_edges_per_layer[
             self.n_standard_layers + i
@@ -652,6 +864,8 @@ class HybridEGNN(nn.Module):
                 sparse_rows,
                 sparse_cols)
 
+        self.last_frame_weights = tuple(frame_weights)
+        self.last_frame_probabilities = tuple(frame_probabilities)
         h = self.node_dec(h)
         # node_mask must be (total_nodes, 1) to broadcast correctly over hidden_nf
         h = h * node_mask
@@ -791,8 +1005,10 @@ def _color_masks_single(edge_index):
 # Suggestion #2: mass_product scoring 
 ###############################################################################
 
-def _score_color_classes(color_masks, edge_index, masses, positions):
-    """Score each color by the mean endpoint-mass product divided by distance."""
+def _score_color_classes(color_masks, edge_index, masses, positions, distance_power=1):
+    """Score each color by mean m_i*m_j / max(distance, 1e-8)**power."""
+    if distance_power not in (1, 2):
+        raise ValueError('distance_power must be 1 or 2')
     rows, cols = edge_index
     scores = []
     for mask in color_masks:
@@ -801,7 +1017,8 @@ def _score_color_classes(color_masks, edge_index, masses, positions):
             scores.append(float("-inf"))
             continue
         distances = torch.norm(positions[rows[m]] - positions[cols[m]], dim=-1)
-        pair_scores = masses[rows[m]] * masses[cols[m]] / distances.clamp_min(1e-8)
+        denominator = distances.clamp_min(1e-8).pow(distance_power)
+        pair_scores = masses[rows[m]] * masses[cols[m]] / denominator
         scores.append(pair_scores.mean().item())
     return scores
 
@@ -812,8 +1029,9 @@ def build_frame_schedule_single(
     n_layers,
     mass_table,
     color_masks=None,
+    distance_power=1,
 ):
-    """Vizing-color edges, select top K by mean mass-product/distance, order ascending."""
+    """Select top K Vizing colors by mean mass-product/distance**power, ascending."""
     z = charges.long().clamp(0, mass_table.size(0) - 1)
     masses = mass_table.to(z.device)[z]
     if color_masks is None:
@@ -822,7 +1040,7 @@ def build_frame_schedule_single(
     if not color_masks:
         raise ValueError("No edges found — cannot build frame schedule.")
 
-    scores = _score_color_classes(color_masks, edge_index, masses, positions)
+    scores = _score_color_classes(color_masks, edge_index, masses, positions, distance_power)
     selected = sorted(range(len(scores)), key=lambda c: (-scores[c], c))[:n_layers]
     ordered = sorted(selected, key=lambda c: (scores[c], c))
     if not ordered:
@@ -839,6 +1057,7 @@ def precompute_molecule_colorings(
     dataloaders: Dict,
     n_layers: int,
     active_layer_start: int = 0,
+    distance_power: int = 1,
 ) -> Dict[tuple, Dict[str, List[torch.Tensor]]]:
     """
     Precompute the fixed Vizing/top-K schedule for each unique molecule geometry.
@@ -848,7 +1067,11 @@ def precompute_molecule_colorings(
     The standard-layer slots will simply be unused at inference time.
     active_layer_start marks the first pairwise layer; preceding dense-layer
     slots are left empty.
+    distance_power selects inverse distance (1) or inverse squared distance (2).
+    The schedule cache is local to this call and therefore to this scoring choice.
     """
+    if distance_power not in (1, 2):
+        raise ValueError('distance_power must be 1 or 2')
     mass_table = _build_mass_table()
     cache: Dict[tuple, Dict[str, List[torch.Tensor]]] = {}
     if not 0 <= active_layer_start <= n_layers:
@@ -897,6 +1120,7 @@ def precompute_molecule_colorings(
                     n_layers=n_layers - start,
                     mass_table=mass_table,
                     color_masks=template_masks,
+                    distance_power=distance_power,
                 )
 
                 layer_rows, layer_cols, layer_counts = [], [], []
