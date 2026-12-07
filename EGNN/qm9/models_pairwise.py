@@ -47,6 +47,61 @@ class E_GCL_mask(E_GCL):
         return h, coord, edge_attr
 
 
+class E_GCL_mask_signed_push(E_GCL_mask):
+    """Ordinary EGNN update plus a normalized dense signed-push residual.
+
+    The EGNN message, aggregation, and node MLP are inherited unchanged. A
+    separate branch forms symmetric edge context ``[h_i+h_j, |h_i-h_j|, r]``
+    and adds a degree-normalized, antisymmetric residual. Setting
+    ``push_scale`` to zero recovers E_GCL_mask exactly.
+    """
+    def __init__(self, input_nf, output_nf, hidden_nf, edges_in_d=0,
+                 nodes_attr_dim=0, act_fn=nn.SiLU(), recurrent=True,
+                 coords_weight=1.0, attention=False, push_nf=64,
+                 push_activation='tanh', push_k_mode='edgewise',
+                 push_scale_initial=0.05):
+        super().__init__(input_nf, output_nf, hidden_nf, edges_in_d,
+                         nodes_attr_dim, act_fn, recurrent, coords_weight,
+                         attention)
+        if push_activation not in ('tanh', 'softsign'):
+            raise ValueError('push_activation must be tanh or softsign.')
+        if push_k_mode not in ('edgewise', 'global'):
+            raise ValueError('push_k_mode must be edgewise or global.')
+        context_nf = 2 * input_nf + 1
+        self.push_context = nn.Sequential(nn.Linear(context_nf, push_nf), nn.SiLU())
+        self.push_value = nn.Linear(push_nf, input_nf)
+        self.push_attention = nn.Linear(push_nf, 1)
+        # Always construct this head so branch initialization remains matched
+        # across edgewise/global-k ablations. It is unused for global k.
+        self.push_k_head = nn.Linear(push_nf, 1)
+        self.push_k = nn.Parameter(torch.ones(()))
+        self.push_k_mode = push_k_mode
+        self.push_nonlin = nn.Tanh() if push_activation == 'tanh' else nn.Softsign()
+        self.push_scale = nn.Parameter(torch.tensor(float(push_scale_initial)))
+
+    def forward(self, h, edge_index, coord, node_mask, edge_mask,
+                edge_attr=None, node_attr=None, n_nodes=None, radial=None,
+                fast_path=False):
+        h_before = h
+        h_base, coord, edge_attr = super().forward(
+            h, edge_index, coord, node_mask, edge_mask, edge_attr=edge_attr,
+            node_attr=node_attr, n_nodes=n_nodes, radial=radial,
+            fast_path=fast_path)
+        row, col = edge_index
+        if radial is None:
+            radial = (coord[row] - coord[col]).square().sum(dim=-1, keepdim=True)
+        difference = h_before[row] - h_before[col]
+        context = torch.cat((h_before[row] + h_before[col], difference.abs(), radial), dim=-1)
+        context = self.push_context(context)
+        attention = torch.sigmoid(self.push_attention(context))
+        k = torch.tanh(self.push_k_head(context)) if self.push_k_mode == 'edgewise' else self.push_k
+        messages = attention * k * self.push_nonlin(self.push_value(context)) * difference
+        aggregate = torch.zeros_like(h_before).index_add_(0, row, messages)
+        normalizer = h_before.new_zeros((h_before.shape[0], 1)).index_add_(0, row, attention)
+        push = aggregate / normalizer.clamp_min(1.0)
+        return (h_base + self.push_scale * push) * node_mask, coord, edge_attr
+
+
 class EGNN(nn.Module):
     """Standard EGNN"""
     def __init__(self, in_node_nf, in_edge_nf, hidden_nf, device='cpu',
@@ -494,13 +549,17 @@ class PairwiseSymAsymBottleneckLayer(nn.Module):
         symmetric_inputs.append(radial)
         z_s = self.f_s(torch.cat(symmetric_inputs, dim=-1))
 
+        gate = self.gate_values(h_s, h_d_abs, radial)
+        z_d = (h_d.sign() if self.antisymmetric_basis == 'sign' else h_d) * gate
+        return z_s, z_d
+
+    def gate_values(self, h_s, h_d_abs, radial):
+        """Return the learned signed/difference gate from symmetric context."""
         gate_inputs = []
         if self.gate_uses_sum:
             gate_inputs.append(h_s)
         gate_inputs.extend([h_d_abs, radial])
-        gate = self.f_d_gate(torch.cat(gate_inputs, dim=-1))
-        z_d = (h_d.sign() if self.antisymmetric_basis == 'sign' else h_d) * gate
-        return z_s, z_d
+        return self.f_d_gate(torch.cat(gate_inputs, dim=-1))
 
     def forward(self, h, x, rows, cols, edge_weights=None):
         if rows.size(0) == 0:
@@ -524,6 +583,79 @@ class PairwiseSymAsymBottleneckLayer(nn.Module):
         h_updated[rows] = h_i_new
         h_updated[cols] = h_j_new
         return h_updated
+
+
+class PairwiseCenteredDifferenceBottleneckLayer(PairwiseSymAsymBottleneckLayer):
+    """Selected-pair sym/asym update with a zero-centered difference scale.
+
+    Its direct pair update is
+
+    ``z_d = .5 * (k * tanh(q_ij) - 1) * (h_i - h_j)``.
+
+    Since the endpoints of a selected frame form a disjoint matching, the
+    inherited simultaneous endpoint update gives exactly
+    ``d_ij^{t+1} = k * tanh(q_ij) * d_ij^t`` for every selected pair.  The
+    symmetric message is retained and cancels from that difference.  ``k=2``
+    admits contraction, amplification, and sign reversal.
+    """
+    def __init__(self, hidden_nf, pairwise_nf, act_fn=nn.SiLU(),
+                 difference_scale=2.0, **kwargs):
+        super().__init__(hidden_nf, pairwise_nf, act_fn=act_fn, **kwargs)
+        self.f_d_gate[-1] = nn.Tanh()
+        self.difference_scale = float(difference_scale)
+
+    def pair_updates(self, h_i, h_j, radial):
+        h_s = h_i + h_j
+        h_d = h_i - h_j
+        h_d_abs = h_d.abs()
+
+        symmetric_inputs = [h_s]
+        if self.symmetric_uses_abs_diff:
+            symmetric_inputs.append(h_d_abs)
+        symmetric_inputs.append(radial)
+        z_s = self.f_s(torch.cat(symmetric_inputs, dim=-1))
+
+        gate = self.gate_values(h_s, h_d_abs, radial)
+        z_d = 0.5 * (self.difference_scale * gate - 1.0) * h_d
+        return z_s, z_d
+
+
+class PairwiseResidualTanhDifferenceBottleneckLayer(PairwiseSymAsymBottleneckLayer):
+    """Selected-pair tanh interaction with an explicit residual multiplier.
+
+    The two endpoints still receive the usual symmetric update.  The odd
+    update is set to ``z_d = .5*k*tanh(q_ij)*(h_i-h_j)``, giving exactly
+
+    ``d_ij^(t+1) = (1 + k*tanh(q_ij))*d_ij^t``.
+
+    ``k`` is either the fixed scalar one or a scalar parameter initialized at
+    one.  It is deliberately scalar (not a per-channel vector) so this is a
+    minimal, interpretable change to the original pairwise interaction.
+    """
+    def __init__(self, hidden_nf, pairwise_nf, act_fn=nn.SiLU(),
+                 learnable_k=False, initial_k=1.0, **kwargs):
+        super().__init__(hidden_nf, pairwise_nf, act_fn=act_fn, **kwargs)
+        self.f_d_gate[-1] = nn.Tanh()
+        if learnable_k:
+            self.k = nn.Parameter(torch.tensor(float(initial_k)))
+        else:
+            self.register_buffer('k', torch.tensor(float(initial_k)))
+        self.learnable_k = bool(learnable_k)
+
+    def pair_updates(self, h_i, h_j, radial):
+        h_s = h_i + h_j
+        h_d = h_i - h_j
+        h_d_abs = h_d.abs()
+
+        symmetric_inputs = [h_s]
+        if self.symmetric_uses_abs_diff:
+            symmetric_inputs.append(h_d_abs)
+        symmetric_inputs.append(radial)
+        z_s = self.f_s(torch.cat(symmetric_inputs, dim=-1))
+
+        gate = self.gate_values(h_s, h_d_abs, radial)
+        z_d = 0.5 * self.k * gate * h_d
+        return z_s, z_d
 
 
 class PairwiseMixedOddLayer(PairwiseSymAsymBottleneckLayer):
