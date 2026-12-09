@@ -1,15 +1,15 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Start','Pause','Resume','Status','Follow')][string]$Action='Start',
-    [ValidateSet('PairwiseSignedGates','PairwiseResidualTanhK','PairwiseAlpha','AlphaBaselineComparison','SoftsignMultiTarget','SoftsignMultiTargetCv','DenseEGNNPush','DenseComponentAblation')][string]$Study='PairwiseAlpha',
+    [ValidateSet('PairwiseSignedGates','PairwiseResidualTanhK','PairwiseAlpha','AlphaBaselineComparison','SoftsignMultiTarget','SoftsignMultiTargetCv','SoftsignLumoGapG','SoftsignLumoGapR2','TanhLumoGapR2','DenseEGNNPush','DenseComponentAblation')][string]$Study='PairwiseAlpha',
     [string]$OutputRoot='',
     [switch]$NoFollow
 )
 $ErrorActionPreference='Stop'
 $repo=Split-Path -Parent $PSScriptRoot
 $python=Join-Path $repo 'qm9/gpu_benchmark_env/Scripts/python.exe'
-$suite=if($Study -eq 'PairwiseSignedGates'){'pairwise_signed_gates'}elseif($Study -eq 'PairwiseResidualTanhK'){'pairwise_residual_tanh_k'}elseif($Study -eq 'PairwiseAlpha'){'pairwise_alpha'}elseif($Study -eq 'AlphaBaselineComparison'){'alpha_baseline_comparison'}elseif($Study -eq 'SoftsignMultiTarget'){'softsign_multitarget'}elseif($Study -eq 'SoftsignMultiTargetCv'){'softsign_multitarget_cv'}elseif($Study -eq 'DenseEGNNPush'){'dense_egnn_push'}else{'dense_component_ablation'}
-if(-not $OutputRoot){$OutputRoot='qm9/experiments/hybrid_'+$suite+'_independent';if($Study -eq 'PairwiseAlpha'){$OutputRoot+='_paper_lr'};if($Study -eq 'AlphaBaselineComparison'){$OutputRoot+='_seed3'}}
+$suite=if($Study -eq 'PairwiseSignedGates'){'pairwise_signed_gates'}elseif($Study -eq 'PairwiseResidualTanhK'){'pairwise_residual_tanh_k'}elseif($Study -eq 'PairwiseAlpha'){'pairwise_alpha'}elseif($Study -eq 'AlphaBaselineComparison'){'alpha_baseline_comparison'}elseif($Study -eq 'SoftsignMultiTarget'){'softsign_multitarget'}elseif($Study -eq 'SoftsignMultiTargetCv'){'softsign_multitarget_cv'}elseif($Study -eq 'SoftsignLumoGapG'){'softsign_lumo_gap_G_stable'}elseif($Study -eq 'SoftsignLumoGapR2'){'softsign_lumo_gap_r2'}elseif($Study -eq 'TanhLumoGapR2'){'tanh_lumo_gap_r2'}elseif($Study -eq 'DenseEGNNPush'){'dense_egnn_push'}else{'dense_component_ablation'}
+if(-not $OutputRoot){$OutputRoot='qm9/experiments/hybrid_'+$suite+'_independent';if($Study -eq 'PairwiseAlpha'){$OutputRoot+='_paper_lr'};if($Study -eq 'AlphaBaselineComparison'){$OutputRoot+='_seed3'};if($Study -eq 'SoftsignLumoGapG'){$OutputRoot+='_original_settings'}}
 if(-not [IO.Path]::IsPathRooted($OutputRoot)){$OutputRoot=Join-Path $repo $OutputRoot}
 $OutputRoot=[IO.Path]::GetFullPath($OutputRoot)
 $pause=Join-Path $OutputRoot 'pause.request';$log="$OutputRoot.log";$errors="$OutputRoot.errors.log"
