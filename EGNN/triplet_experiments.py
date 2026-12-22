@@ -17,6 +17,28 @@ MODES = ('learned', 'uniform', 'egnn')
 GPUS = dict(learned='5070', uniform='5070', egnn='4060')
 SEEDS = [5, 3, 2]
 
+def apply_gpu_routing(defaults, path):
+    """Read controller-only routing without altering worker/checkpoint configs."""
+    result = dict(defaults)
+    if path.exists():
+        routing = json.loads(path.read_text())
+        if not isinstance(routing, dict) or any(k not in defaults or v not in ('4060','5070') for k,v in routing.items()):
+            raise ValueError('Invalid matched-k GPU routing file.')
+        result.update(routing)
+    return result
+
+def gpu_slot_available(mode, active, gpus, limits):
+    limit = limits.get(gpus[mode])
+    return limit is None or sum(gpus[m] == gpus[mode] for m in active) < limit
+
+def next_retry_seed(cfg, mode, current):
+    order = cfg.get('seed_fallback_order', {}).get(mode)
+    if order:
+        if current in order and order.index(current)+1 < len(order):
+            return order[order.index(current)+1]
+        return max(current+1,max(order)+1)
+    return max(current+1,cfg.get('first_fallback_seed',current+1))
+
 
 def alive(record):
     try:
@@ -79,7 +101,7 @@ def new_group(index):
 def seed_for_worker(cfg, state, mode):
     """Resolve a run seed, including rotated per-mode seed groups."""
     if cfg.get('retry_next_seed'):
-        return state['workers'][mode].get('seed', cfg.get('starting_seed', 1))
+        return state['workers'][mode].get('seed', cfg.get('mode_seeds', {}).get(mode, cfg.get('starting_seed', 1)))
     groups = cfg.get('mode_seed_groups')
     if groups:
         return groups[state['seed_index']][mode]
@@ -98,9 +120,36 @@ def configure_worker(root, state, cfg, mode):
     if not path.exists():
         seed = seed_for_worker(cfg, state, mode)
         worker_cfg=dict(cfg, mode=mode, seed=seed, frame_cache=str(root/'frames.pt'))
-        if cfg.get('suite') in ('softsign_multitarget','softsign_multitarget_cv','softsign_lumo_gap_G_stable','softsign_lumo_gap_r2','tanh_lumo_gap_r2'):
-            target={'softsign_lumo':'lumo','softsign_gap':'gap','softsign_mu':'mu','softsign_cv':'Cv','softsign_G':'G','softsign_r2':'r2','tanh_lumo':'lumo','tanh_gap':'gap','tanh_r2':'r2'}[mode]
+        if cfg.get('suite') in ('softsign_multitarget','softsign_multitarget_cv','softsign_lumo_gap_G_stable','softsign_lumo_gap_r2','tanh_lumo_gap_r2','tanh_energies_r2'):
+            target={'softsign_lumo':'lumo','softsign_gap':'gap','softsign_mu':'mu','softsign_cv':'Cv','softsign_G':'G','softsign_r2':'r2','tanh_lumo':'lumo','tanh_gap':'gap','tanh_r2':'r2','tanh_U':'U','tanh_U0':'U0','tanh_zpve':'zpve'}[mode]
             worker_cfg.update(target=target, lr=0.001 if target in ('lumo','gap') else 0.0005)
+        if cfg.get('suite') in ('lumo_gap_pair_variants','lumo_gap_mu_queued','lumo_gap_alpha_retry'):
+            worker_cfg.update(target={'midpoint_lumo':'lumo','node_lumo':'lumo',
+                                      'midpoint_gap':'gap','node_gap':'gap',
+                                      'midpoint_mu':'mu','node_mu':'mu',
+                                      'midpoint_alpha':'alpha','node_alpha':'alpha'}[mode],
+                              lr=.0005 if mode in ('midpoint_mu','node_mu','midpoint_alpha','node_alpha') else .001)
+        if cfg.get('suite') == 'alpha_r2_cv_staged':
+            worker_cfg.update(target={'product_alpha':'alpha','node_alpha':'alpha',
+                                      'product_r2':'r2','node_r2':'r2',
+                                      'midpoint_r2':'r2','midpoint_cv':'Cv'}[mode],lr=.0005)
+        if cfg.get('suite') == 'dual_scale_homo_alpha_mu':
+            worker_cfg.update(target={'dual_homo':'homo','dual_alpha':'alpha','dual_mu':'mu'}[mode],
+                              lr=.001 if mode=='dual_homo' else .0005)
+        if cfg.get('suite') == 'dual_scale_r2_lumo_gap':
+            worker_cfg.update(target={'dual_r2':'r2','dual_lumo':'lumo','dual_gap':'gap'}[mode], lr=.0005)
+        if cfg.get('suite') == 'product_bypass_properties':
+            target=mode.split('_',1)[0]
+            worker_cfg.update(target=target, lr=.001 if target=='homo' else .0005,
+                              checkpoint_epochs=[150,300])
+            if mode.endswith('_prefix'):
+                worker_cfg['stop_after_epoch']=300
+            else:
+                cutoff=int(mode.rsplit('bypass',1)[1])
+                prefix_mode=f'{target}_prefix'
+                prefix_dir=worker_dir(root,state,prefix_mode,cfg)
+                worker_cfg.update(pairwise_cutoff=cutoff,
+                    prefix_checkpoint=str(prefix_dir/f'seed_{seed}'/prefix_mode/f'epoch_{cutoff}.pt'))
         atomic_json(path, worker_cfg)
     return folder
 
@@ -110,12 +159,22 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument('--root', type=Path, required=True)
     p.add_argument('--resume', action='store_true')
+    p.add_argument('--add-u', action='store_true', help='On paused tanh study resume, add independent U worker on 4060.')
     p.add_argument('--smoke', action='store_true')
     p.add_argument('--cpu', action='store_true')
     p.add_argument('--pause-existing', action='store_true')
     p.add_argument('--independent-failures', action='store_true',
                    help='Let unaffected workers finish when one worker fails or errors.')
-    p.add_argument('--suite', choices=['original','isolation','branch200','bypass_sweep','bypass_early','bypass_late','scale_abd','dense_symasym','dense_activations','dense_corrected_attention','dense_component_ablation','pairwise_signed_gates','pairwise_residual_tanh_k','dense_egnn_push','pairwise_alpha','alpha_baseline_comparison','softsign_multitarget','softsign_multitarget_cv','softsign_lumo_gap_G_stable','softsign_lumo_gap_r2','tanh_lumo_gap_r2'], default='original')
+    p.add_argument('--suite', choices=['original','isolation','branch200','bypass_sweep','bypass_early','bypass_late','scale_abd','dense_symasym','dense_activations','dense_corrected_attention','dense_component_ablation','pairwise_signed_gates','pairwise_residual_tanh_k','dense_egnn_push','pairwise_alpha','alpha_baseline_comparison','softsign_multitarget','softsign_multitarget_cv','softsign_lumo_gap_G_stable','softsign_lumo_gap_r2','tanh_lumo_gap_r2','tanh_energies_r2','homo_antisym_four'], default='original')
+    p._option_string_actions['--suite'].choices.append('homo_symmetric_staged')
+    p._option_string_actions['--suite'].choices.append('homo_matched_k')
+    p._option_string_actions['--suite'].choices.append('lumo_gap_pair_variants')
+    p._option_string_actions['--suite'].choices.append('lumo_gap_mu_queued')
+    p._option_string_actions['--suite'].choices.append('lumo_gap_alpha_retry')
+    p._option_string_actions['--suite'].choices.append('alpha_r2_cv_staged')
+    p._option_string_actions['--suite'].choices.append('product_bypass_properties')
+    p._option_string_actions['--suite'].choices.append('dual_scale_homo_alpha_mu')
+    p._option_string_actions['--suite'].choices.append('dual_scale_r2_lumo_gap')
     a = p.parse_args()
     root = a.root.resolve()
     if a.pause_existing:
@@ -273,6 +332,78 @@ def main():
             MODES=('tanh_lumo','tanh_gap','tanh_r2')
             GPUS=dict(tanh_lumo='5070',tanh_gap='5070',tanh_r2='4060')
             SEEDS=[5]
+        if a.suite == 'tanh_energies_r2':
+            cfg.update(suite='tanh_energies_r2', independent_failures=True,
+                       retry_next_seed=True, starting_seed=5, lr=0.0005)
+            MODES=('tanh_U','tanh_U0','tanh_zpve','tanh_r2')
+            GPUS=dict(tanh_U='5070',tanh_U0='5070',tanh_zpve='5070',tanh_r2='4060')
+            SEEDS=[5]
+        if a.suite == 'homo_antisym_four':
+            cfg.update(suite='homo_antisym_four', target='homo', independent_failures=True, lr=0.001)
+            MODES=('ordered_antisym','odd_bottleneck','symmetric_only','annealed_k')
+            GPUS=dict(ordered_antisym='5070',odd_bottleneck='5070',symmetric_only='4060',annealed_k='4060')
+            SEEDS=[5]
+        if a.suite == 'homo_symmetric_staged':
+            cfg.update(suite='homo_symmetric_staged', target='homo', independent_failures=True, lr=.001)
+            MODES=('symmetric_product','symmetric_gated','symmetric_midpoint','pair_node_conditioned')
+            GPUS={mode:'5070' for mode in MODES}
+            SEEDS=[5]
+        if a.suite == 'homo_matched_k':
+            cfg.update(suite='homo_matched_k', target='homo', independent_failures=True, lr=.001)
+            MODES=('matched_learned_k','matched_zero_k','matched_freeze150')
+            GPUS=dict(matched_learned_k='5070',matched_zero_k='5070',matched_freeze150='4060')
+            SEEDS=[3]
+        if a.suite == 'lumo_gap_pair_variants':
+            cfg.update(suite='lumo_gap_pair_variants', independent_failures=True,
+                       retry_next_seed=True, starting_seed=5, first_fallback_seed=9, lr=.001)
+            MODES=('midpoint_lumo','node_lumo','midpoint_gap','node_gap')
+            GPUS=dict(midpoint_lumo='5070',node_lumo='5070',midpoint_gap='5070',node_gap='4060')
+            SEEDS=[5]
+        if a.suite == 'lumo_gap_mu_queued':
+            MODES=('midpoint_lumo','node_lumo','midpoint_gap','node_gap','midpoint_mu','node_mu')
+            GPUS={m:('4060' if m.endswith('_mu') else '5070') for m in MODES}
+            cfg.update(suite='lumo_gap_mu_queued', independent_failures=True, lr=.001,
+                       mode_seeds={'midpoint_lumo':16,'node_lumo':16,'midpoint_gap':24,'node_gap':24,'midpoint_mu':3,'node_mu':3},
+                       gpu_slots={'5070':2,'4060':1})
+            SEEDS=[5]
+        if a.suite == 'lumo_gap_alpha_retry':
+            MODES=('midpoint_lumo','node_lumo','midpoint_gap','node_gap','midpoint_alpha','node_alpha')
+            GPUS={m:('4060' if m.endswith('_alpha') else '5070') for m in MODES}
+            cfg.update(suite='lumo_gap_alpha_retry',independent_failures=True,retry_next_seed=True,
+                       mode_seeds={'midpoint_lumo':17,'node_lumo':17,'midpoint_gap':25,'node_gap':25,'midpoint_alpha':5,'node_alpha':5},
+                       gpu_slots={'5070':2,'4060':1},detect_high_loss_plateau=True)
+            SEEDS=[5]
+        if a.suite == 'alpha_r2_cv_staged':
+            MODES=('product_alpha','node_alpha','product_r2','node_r2','midpoint_r2','midpoint_cv')
+            GPUS={m:('4060' if m.startswith('midpoint_') else '5070') for m in MODES}
+            cfg.update(suite='alpha_r2_cv_staged',independent_failures=True,retry_next_seed=True,
+                       mode_seeds={m:(1 if m=='midpoint_cv' else 5) for m in MODES},
+                       seed_fallback_order={m:([1,3,2,5,4] if m=='midpoint_cv' else [5,3,2,1,4]) for m in MODES},
+                       gpu_slots={'5070':2,'4060':1},lr=.0005,detect_high_loss_plateau=True)
+            SEEDS=[5]
+        if a.suite == 'product_bypass_properties':
+            MODES=tuple(f'{target}_{phase}' for phase in ('prefix','bypass150','bypass300') for target in ('homo','r2','alpha'))
+            GPUS={m:('4060' if m.startswith('alpha_') else '5070') for m in MODES}
+            cfg.update(suite='product_bypass_properties',independent_failures=True,
+                       gpu_slots={'5070':2,'4060':1},lr=.001)
+            SEEDS=[5]
+        if a.suite == 'dual_scale_homo_alpha_mu':
+            MODES=('dual_homo','dual_alpha','dual_mu')
+            GPUS=dict(dual_homo='5070',dual_alpha='5070',dual_mu='4060')
+            cfg.update(suite='dual_scale_homo_alpha_mu',independent_failures=True,retry_next_seed=True,
+                       mode_seeds={'dual_homo':5,'dual_alpha':5,'dual_mu':3},
+                       seed_fallback_order={'dual_homo':[5,3,2,1,4],'dual_alpha':[5,3,2,1,4],
+                                            'dual_mu':[3,5,2,1,4]},
+                       lr=.001,detect_high_loss_plateau=True)
+            SEEDS=[5]
+        if a.suite == 'dual_scale_r2_lumo_gap':
+            MODES=('dual_r2','dual_lumo','dual_gap')
+            GPUS=dict(dual_r2='5070',dual_lumo='5070',dual_gap='4060')
+            cfg.update(suite='dual_scale_r2_lumo_gap',independent_failures=True,retry_next_seed=True,
+                       mode_seeds={'dual_r2':5,'dual_lumo':16,'dual_gap':24},
+                       seed_fallback_order={'dual_r2':[5,3,2,1,4], 'dual_lumo':[16,17,18,19], 'dual_gap':[24,25,26,27]},
+                       gpu_slots={'5070':2,'4060':1},lr=.0005,detect_high_loss_plateau=True)
+            SEEDS=[5]
         if a.smoke:
             cfg.update(epochs=2, batch_size=8, num_train=32, num_valid=16,
                        num_test=16, eval_train=16, diagnostic_every=1, smoke=True)
@@ -286,6 +417,24 @@ def main():
             '3': 'Hybrid(7,4) completed 1000, final val 26.2776; original internal (4,4) also completed.',
             '2': 'Hybrid(7,4) completed 1000, final val 26.6971.',
             'excluded_4': 'Good completed (7,4), but failed in the recent (7,1) comparison.'}))
+        if a.suite == 'lumo_gap_mu_queued':
+            atomic_json(root/'seed_evidence.json', dict(mode_seeds=cfg['mode_seeds'], reasons={
+                'lumo_16':'Prior residual-tanh LUMO run completed 1000 epochs.',
+                'gap_24':'Prior residual-tanh gap run completed 1000 epochs.',
+                'mu_3':'Prior softsign mu run completed 1000 epochs.',
+                'limitation':'Prior successes used different pairwise interactions; seed stability is not guaranteed.'}))
+        if a.suite == 'alpha_r2_cv_staged':
+            atomic_json(root/'seed_evidence.json',dict(mode_seeds=cfg['mode_seeds'],fallback_order=cfg['seed_fallback_order'],reasons={
+                'alpha_5':'Midpoint alpha completed 1000 epochs.',
+                'r2_5':'Residual-tanh R2 completed 1000 epochs.',
+                'cv_1':'Softsign Cv completed 1000 epochs.',
+                'limitation':'Successes used different interactions; fallback seeds are candidates, not guaranteed successes.'}))
+        if a.suite == 'dual_scale_homo_alpha_mu':
+            atomic_json(root/'seed_evidence.json',dict(mode_seeds=cfg['mode_seeds'],fallback_order=cfg['seed_fallback_order'],reasons={
+                'homo_5':'Earlier learnable-tanh and node-conditioned HOMO runs completed.',
+                'alpha_5':'Earlier midpoint, product and node-conditioned alpha runs completed.',
+                'mu_3':'Earlier midpoint and node-conditioned mu runs completed.',
+                'limitation':'Prior successes used other interaction functions and do not guarantee stability.'}))
     if cfg.get('suite') == 'isolation':
         MODES=('egnn8','isolated','bypass300')
         GPUS=dict(egnn8='5070',isolated='5070',bypass300='4060')
@@ -382,12 +531,68 @@ def main():
         MODES=('tanh_lumo','tanh_gap','tanh_r2')
         GPUS=dict(tanh_lumo='5070',tanh_gap='5070',tanh_r2='4060')
         SEEDS=[cfg['starting_seed']]
+        if a.add_u or 'tanh_U' in state['workers']:
+            MODES=MODES+('tanh_U',)
+            GPUS['tanh_U']='4060'
+    if cfg.get('suite') == 'tanh_energies_r2':
+        MODES=('tanh_U','tanh_U0','tanh_zpve','tanh_r2')
+        GPUS=dict(tanh_U='5070',tanh_U0='5070',tanh_zpve='5070',tanh_r2='4060')
+        SEEDS=[cfg['starting_seed']]
+    if cfg.get('suite') == 'homo_antisym_four':
+        MODES=('ordered_antisym','odd_bottleneck','symmetric_only','annealed_k')
+        GPUS=dict(ordered_antisym='5070',odd_bottleneck='5070',symmetric_only='4060',annealed_k='4060')
+        SEEDS=[5]
+    if cfg.get('suite') == 'homo_symmetric_staged':
+        MODES=('symmetric_product','symmetric_gated','symmetric_midpoint','pair_node_conditioned')
+        GPUS={mode:'5070' for mode in MODES}
+        SEEDS=[5]
+    if cfg.get('suite') == 'homo_matched_k':
+        MODES=('matched_learned_k','matched_zero_k','matched_freeze150')
+        GPUS=dict(matched_learned_k='5070',matched_zero_k='5070',matched_freeze150='4060')
+        SEEDS=[3]
+        GPUS=apply_gpu_routing(GPUS, root/'gpu_routing.json')
+    if cfg.get('suite') == 'lumo_gap_pair_variants':
+        MODES=('midpoint_lumo','node_lumo','midpoint_gap','node_gap')
+        GPUS=dict(midpoint_lumo='5070',node_lumo='5070',midpoint_gap='5070',node_gap='4060')
+        SEEDS=[cfg['starting_seed']]
+    if cfg.get('suite') == 'lumo_gap_mu_queued':
+        MODES=('midpoint_lumo','node_lumo','midpoint_gap','node_gap','midpoint_mu','node_mu')
+        GPUS={m:('4060' if m.endswith('_mu') else '5070') for m in MODES}
+        SEEDS=[5]
+    if cfg.get('suite') == 'lumo_gap_alpha_retry':
+        MODES=('midpoint_lumo','node_lumo','midpoint_gap','node_gap','midpoint_alpha','node_alpha')
+        GPUS={m:('4060' if m.endswith('_alpha') else '5070') for m in MODES}
+        SEEDS=[5]
+    if cfg.get('suite') == 'alpha_r2_cv_staged':
+        MODES=('product_alpha','node_alpha','product_r2','node_r2','midpoint_r2','midpoint_cv')
+        GPUS={m:('4060' if m.startswith('midpoint_') else '5070') for m in MODES}
+        SEEDS=[5]
+    if cfg.get('suite') == 'product_bypass_properties':
+        MODES=tuple(f'{target}_{phase}' for phase in ('prefix','bypass150','bypass300') for target in ('homo','r2','alpha'))
+        GPUS={m:('4060' if m.startswith('alpha_') else '5070') for m in MODES}
+        SEEDS=[5]
+    if cfg.get('suite') == 'dual_scale_homo_alpha_mu':
+        MODES=('dual_homo','dual_alpha','dual_mu')
+        GPUS=dict(dual_homo='5070',dual_alpha='5070',dual_mu='4060')
+        SEEDS=[5]
+    if cfg.get('suite') == 'dual_scale_r2_lumo_gap':
+        MODES=('dual_r2','dual_lumo','dual_gap')
+        GPUS=dict(dual_r2='5070',dual_lumo='5070',dual_gap='4060')
+        SEEDS=[5]
     lock = root/'controller.json'
     if lock.exists() and alive(json.loads(lock.read_text())):
         raise RuntimeError('Controller is already running.')
     for f in root.glob('seed_*/*/controller.json'):
         if alive(json.loads(f.read_text())):
             raise RuntimeError(f'Worker is still running: {f.parent}. Pause before resume.')
+    if a.add_u:
+        if not a.resume or cfg.get('suite') != 'tanh_lumo_gap_r2':
+            raise ValueError('--add-u requires resuming the paused tanh LUMO/gap/R2 study.')
+        if 'tanh_U' not in state['workers']:
+            state['workers']['tanh_U']=dict(attempt=1,status='ready',seed=5)
+            state['failures']['tanh_U']=0
+            state['events'].append(dict(mode='tanh_U',event='added_U',seed=5,time=time.time()))
+            atomic_json(root/'state.json',state)
     status = 'running'
     active = {}
     root.joinpath('pause.request').unlink(missing_ok=True)
@@ -397,7 +602,7 @@ def main():
         atomic_json(root/'state.json', state)
         atomic_json(lock, dict(pid=os.getpid(), created=psutil.Process().create_time(),
                               running=status == 'running', status=status,
-                              seed=SEEDS[state['seed_index']]))
+                              seed=None if cfg.get('mode_seeds') else SEEDS[state['seed_index']]))
 
     def launch(mode):
         folder = configure_worker(root, state, cfg, mode)
@@ -442,7 +647,24 @@ def main():
             paused = (root/'pause.request').exists()
             if not paused and not state['pending_switch']:
                 for mode, w in state['workers'].items():
+                    if cfg.get('suite') == 'product_bypass_properties':
+                        target=mode.split('_',1)[0]
+                        dependencies=([f'{target}_prefix'] if '_bypass' in mode else [])
+                        if mode.endswith('bypass300'):
+                            dependencies += [f'{t}_bypass150' for t in ('homo','r2','alpha')]
+                        if any(state['workers'][m]['status'] != 'completed' for m in dependencies):
+                            continue
+                    if cfg.get('suite') == 'alpha_r2_cv_staged':
+                        dependencies = (('product_alpha','node_alpha') if mode in ('product_r2','node_r2')
+                                        else ('midpoint_r2',) if mode == 'midpoint_cv' else ())
+                        if any(state['workers'][m]['status'] != 'completed' for m in dependencies):
+                            continue
+                    if cfg.get('suite') == 'homo_symmetric_staged' and mode in ('symmetric_midpoint','pair_node_conditioned'):
+                        if not all(state['workers'][m]['status']=='completed' for m in ('symmetric_product','symmetric_gated')):
+                            continue
                     if mode not in active and w['status'] in ('ready', 'paused', 'running'):
+                        if not gpu_slot_available(mode, active, GPUS, cfg.get('gpu_slots', {})):
+                            continue
                         launch(mode)
             for mode, (proc, reader, folder) in list(active.items()):
                 if paused or state['pending_switch']:
@@ -461,7 +683,7 @@ def main():
                     w['status'] = 'failed'
                     if cfg.get('retry_next_seed', False):
                         old_seed=seed_for_worker(cfg,state,mode)
-                        next_seed=max(old_seed+1,cfg.get('first_fallback_seed',old_seed+1))
+                        next_seed=next_retry_seed(cfg,mode,old_seed)
                         w.update(seed=next_seed, attempt=1, status='ready')
                         print(f'{mode}: numerical failure on seed {old_seed}; starting seed {next_seed}.', flush=True)
                     elif cfg.get('independent_failures', False):
@@ -495,6 +717,18 @@ def main():
             if not active:
                 if paused:
                     status = 'paused'; break
+                if cfg.get('suite') == 'product_bypass_properties' and any(w['status'] in ('failed','error') for w in state['workers'].values()):
+                    status='stage_error'
+                    print('A required run failed; dependent runs remain queued.',flush=True)
+                    break
+                if cfg.get('suite') == 'alpha_r2_cv_staged' and any(state['workers'][m]['status']=='error' for m in ('product_alpha','node_alpha','midpoint_r2')):
+                    status='stage_error'
+                    print('A prerequisite has a software error; dependent runs remain queued.',flush=True)
+                    break
+                if cfg.get('suite') == 'homo_symmetric_staged' and any(state['workers'][m]['status'] in ('failed','error') for m in ('symmetric_product','symmetric_gated')):
+                    status = 'stage1_failed'
+                    print('First stage failed; second stage will not start.', flush=True)
+                    break
                 if state['pending_switch']:
                     atomic_json(root/f"seed_{SEEDS[state['seed_index']]}"/'attempt_summary.json', state)
                     if state['seed_index']+1 >= len(SEEDS):

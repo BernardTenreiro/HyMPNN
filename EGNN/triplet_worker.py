@@ -1,6 +1,7 @@
 """One matched-seed Hybrid(7,1) condition; launched by triplet_experiments.py."""
 import argparse
 import json
+import math
 import os
 import signal
 from pathlib import Path
@@ -20,6 +21,87 @@ from qm9.models_pairwise import (
     PairwiseSymAsymBottleneckLayer,
 )
 from qm9.training_runtime import atomic_json
+
+
+class PairwiseDualScale(PairwiseSymAsymBottleneckLayer):
+    """Learned multiplicative updates for both pair sum and difference."""
+    def __init__(self, hidden_nf=128, pairwise_nf=64):
+        super().__init__(hidden_nf, pairwise_nf)
+        self.f_d_gate[-1] = nn.Tanh()
+        self.k_s = nn.Parameter(torch.tensor(1.0))
+        self.k_d = nn.Parameter(torch.tensor(1.0))
+
+    def pair_updates(self, h_i, h_j, radial):
+        s, d = h_i+h_j, h_i-h_j
+        context = torch.cat([s, d.abs(), radial], dim=-1)
+        z_s = .5*self.k_s*torch.tanh(self.f_s(context))*s
+        z_d = .5*self.k_d*self.f_d_gate(context)*d
+        return z_s, z_d
+
+
+class PairwiseOddInteraction(PairwiseSymAsymBottleneckLayer):
+    """Selected-pair update with an exactly antisymmetric odd branch."""
+    def __init__(self, hidden_nf, pairwise_nf, kind):
+        super().__init__(hidden_nf, pairwise_nf)
+        del self.f_d_gate
+        self.kind = kind
+        if kind == 'ordered':
+            self.ordered = nn.Sequential(nn.Linear(2*hidden_nf+1, pairwise_nf),
+                                         nn.SiLU(), nn.Linear(pairwise_nf, hidden_nf))
+        elif kind == 'odd':
+            self.odd_in = nn.Linear(hidden_nf, pairwise_nf, bias=False)
+            self.odd_out = nn.Linear(pairwise_nf, hidden_nf, bias=False)
+            self.context_gate = nn.Sequential(nn.Linear(2*hidden_nf+1, pairwise_nf),
+                                              nn.SiLU(), nn.Linear(pairwise_nf, pairwise_nf), nn.Sigmoid())
+        else:
+            raise ValueError(kind)
+
+    def pair_updates(self, h_i, h_j, radial):
+        d = h_i-h_j
+        context = torch.cat([h_i+h_j, d.abs(), radial], dim=-1)
+        z_s = self.f_s(context)
+        if self.kind == 'ordered':
+            ij = self.ordered(torch.cat([h_i,h_j,radial], dim=-1))
+            ji = self.ordered(torch.cat([h_j,h_i,radial], dim=-1))
+            z_d = .5*(ij-ji)
+        else:
+            z_d = self.odd_out(self.context_gate(context)*torch.tanh(self.odd_in(d)))
+        return z_s, z_d
+
+
+class PairwiseSymmetricVariants(PairwiseSymAsymBottleneckLayer):
+    """Four selected-matching pair updates, equivariant under pair swaps."""
+    def __init__(self, kind):
+        super().__init__(128, 64)
+        self.kind = kind
+        del self.f_d_gate
+        if kind == 'product':
+            self.f_s = nn.Sequential(nn.Linear(3*128+1,64), nn.SiLU(), nn.Linear(64,128))
+        elif kind == 'gated':
+            self.gate = nn.Sequential(nn.Linear(257,64), nn.SiLU(), nn.Linear(64,1), nn.Sigmoid())
+        elif kind == 'node_conditioned':
+            self.pair_context = nn.Sequential(nn.Linear(257,64), nn.SiLU(), nn.Linear(64,64))
+            self.node_update = nn.Sequential(nn.Linear(128+64,64), nn.SiLU(), nn.Linear(64,128))
+            del self.f_s
+        elif kind != 'midpoint':
+            raise ValueError(kind)
+
+    def pair_updates(self, h_i, h_j, radial):
+        diff = h_i-h_j
+        context = torch.cat([h_i+h_j, diff.abs(), radial], dim=-1)
+        if self.kind == 'product':
+            z_s = self.f_s(torch.cat([h_i+h_j,diff.abs(),h_i*h_j,radial],dim=-1))
+        elif self.kind == 'node_conditioned':
+            c = self.pair_context(context)
+            di = self.node_update(torch.cat([h_i,c],dim=-1))
+            dj = self.node_update(torch.cat([h_j,c],dim=-1))
+            return .5*(di+dj), .5*(di-dj)
+        else:
+            # The midpoint residual is exactly the existing shared z_s update.
+            z_s = self.f_s(context)
+            if self.kind == 'gated':
+                z_s = self.gate(context)*z_s
+        return z_s, torch.zeros_like(z_s)
 
 
 class PairwiseEGNNOnly(nn.Module):
@@ -153,6 +235,17 @@ class CenteredDifferenceDenseEGCL(nn.Module):
 
 
 class TripletStudy(Study):
+    def before_epoch(self, model, epoch):
+        if self.cfg.get('suite') == 'product_bypass_properties':
+            model.n_pairwise_layers = int(epoch <= self.cfg.get('pairwise_cutoff', 1000))
+        if getattr(model.pairwise_0, 'anneal_fixed_k', False):
+            value = math.exp(-(epoch-1)/40.0) if epoch < 200 else 0.0
+            model.pairwise_0.k.fill_(value)
+        if getattr(model.pairwise_0, 'zero_k_after_150', False) and epoch > 150:
+            with torch.no_grad():
+                model.pairwise_0.k.zero_()
+            model.pairwise_0.k.requires_grad_(False)
+
     def dense_push_model(self, seed, mode):
         """Seven dense EGNN layers, each augmented by a signed push branch."""
         from pairwise_mechanism_study import seed_all
@@ -184,7 +277,49 @@ class TripletStudy(Study):
             return self.dense_push_model(seed, mode)
         # Construct all common modules identically BEFORE replacing interaction.
         model = super().model(seed, 'random' if mode == 'uniform' else 'baseline' if mode == 'baseline' else 'learned')
-        if mode == 'pairwise_tanh':
+        if mode in ('dual_homo','dual_alpha','dual_mu','dual_r2','dual_lumo','dual_gap'):
+            original = model.pairwise_0
+            layer = PairwiseDualScale().to(self.device)
+            layer.load_state_dict(original.state_dict(), strict=False)
+            model.pairwise_0 = layer
+        elif self.cfg.get('suite') == 'product_bypass_properties':
+            model.pairwise_0 = PairwiseSymmetricVariants('product').to(self.device)
+        elif mode in ('matched_learned_k','matched_zero_k','matched_freeze150'):
+            original = model.pairwise_0
+            layer = PairwiseResidualTanhDifferenceBottleneckLayer(
+                hidden_nf=128, pairwise_nf=64, learnable_k=(mode != 'matched_zero_k'),
+                initial_k=0.0 if mode == 'matched_zero_k' else 1.0).to(self.device)
+            layer.load_state_dict(original.state_dict(), strict=False)
+            layer.zero_k_after_150 = mode == 'matched_freeze150'
+            model.pairwise_0 = layer
+        elif mode in ('symmetric_product','symmetric_gated','symmetric_midpoint','pair_node_conditioned','midpoint_lumo','node_lumo','midpoint_gap','node_gap','midpoint_mu','node_mu','midpoint_alpha','node_alpha','product_alpha','product_r2','node_r2','midpoint_r2','midpoint_cv'):
+            original = model.pairwise_0
+            kind = {'symmetric_product':'product','symmetric_gated':'gated',
+                    'symmetric_midpoint':'midpoint','pair_node_conditioned':'node_conditioned',
+                    'midpoint_lumo':'midpoint','node_lumo':'node_conditioned',
+                    'midpoint_gap':'midpoint','node_gap':'node_conditioned',
+                    'midpoint_mu':'midpoint','node_mu':'node_conditioned',
+                    'midpoint_alpha':'midpoint','node_alpha':'node_conditioned',
+                    'product_alpha':'product','product_r2':'product','node_r2':'node_conditioned',
+                    'midpoint_r2':'midpoint','midpoint_cv':'midpoint'}[mode]
+            layer = PairwiseSymmetricVariants(kind).to(self.device)
+            if kind in ('gated','midpoint'):
+                layer.f_s.load_state_dict(original.f_s.state_dict())
+            model.pairwise_0 = layer
+        elif mode in ('ordered_antisym','odd_bottleneck'):
+            original = model.pairwise_0
+            layer = PairwiseOddInteraction(128, 64, 'ordered' if mode == 'ordered_antisym' else 'odd').to(self.device)
+            layer.f_s.load_state_dict(original.f_s.state_dict())
+            model.pairwise_0 = layer
+        elif mode in ('symmetric_only','annealed_k'):
+            original = model.pairwise_0
+            layer = PairwiseResidualTanhDifferenceBottleneckLayer(
+                hidden_nf=128, pairwise_nf=64, learnable_k=False,
+                initial_k=0.0 if mode == 'symmetric_only' else 1.0).to(self.device)
+            layer.load_state_dict(original.state_dict(), strict=False)
+            layer.anneal_fixed_k = mode == 'annealed_k'
+            model.pairwise_0 = layer
+        elif mode == 'pairwise_tanh':
             model.pairwise_0.f_d_gate[-1] = nn.Tanh()
         elif mode == 'pairwise_softsign':
             model.pairwise_0.f_d_gate[-1] = nn.Softsign()
@@ -196,7 +331,7 @@ class TripletStudy(Study):
                 hidden_nf=128, pairwise_nf=64, difference_scale=2.0).to(self.device)
             centered.load_state_dict(original.state_dict())
             model.pairwise_0 = centered
-        elif mode in ('pairwise_tanh_fixed_k1', 'pairwise_tanh_learnable_k','tanh_lumo','tanh_gap','tanh_r2'):
+        elif mode in ('pairwise_tanh_fixed_k1', 'pairwise_tanh_learnable_k','tanh_lumo','tanh_gap','tanh_r2','tanh_U','tanh_U0','tanh_zpve'):
             # Begin from precisely the ordinary Hybrid's pairwise MLP weights.
             # The sole architectural difference is fixed versus learnable k.
             original = model.pairwise_0
@@ -278,6 +413,27 @@ class TripletStudy(Study):
                     scale.copy_(value)
 
     def run(self, mode, seed):
+        if self.cfg.get('suite') == 'product_bypass_properties' and '_bypass' in mode:
+            cutoff=int(mode.rsplit('bypass',1)[1])
+            destination=self.root/f'seed_{seed}'/mode
+            target=destination/'checkpoint.pt'
+            if not target.exists():
+                source=Path(self.cfg['prefix_checkpoint'])
+                cp=torch.load(source,map_location='cpu',weights_only=False)
+                for key in ('epochs','pairwise_layers','batch_size','lr','target','num_train','num_valid','num_test','seed'):
+                    if cp['config'].get(key)!=self.cfg.get(key):
+                        raise ValueError(f'Prefix checkpoint setting mismatch: {key}')
+                if cp['epoch'] != cutoff or cp['seed'] != seed:
+                    raise ValueError('Unexpected prefix checkpoint epoch or seed')
+                if cp['config'].get('frame_cache')!=self.cfg.get('frame_cache'):
+                    raise ValueError('Prefix frame cache differs')
+                destination.mkdir(parents=True,exist_ok=True)
+                cp['config']=self.cfg
+                cp['best_val']=float('inf')
+                save_pt(target,cp)
+                atomic_json(destination/'branch_source.json',dict(source=str(source),epoch=cutoff,
+                    optimizer_preserved=True,scheduler_preserved=True,inherited_seconds=cp['seconds']))
+                print(f'{mode}: branched at epoch {cutoff}; optimizer and scheduler preserved.',flush=True)
         if self.cfg.get('suite') == 'softsign_lumo_gap_r2' and mode == 'softsign_gap' and seed == 7 and not self.cfg.get('smoke'):
             destination = self.root/f'seed_{seed}'/mode
             target = destination/'checkpoint.pt'
